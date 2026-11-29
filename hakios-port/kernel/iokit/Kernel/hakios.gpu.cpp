@@ -81,6 +81,8 @@ uint64_t hakios_gpu_space_root(void *space);
 uint32_t hakios_gpu_ring_rptr(void);
 uint32_t hakios_gpu_ib_rem(void);
 uint32_t hakios_gpu_roq_ib1(void);
+uint64_t hakios_gpu_ib_base(void);
+void hakios_gpu_state(const char * why, uint32_t fence);
 void hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr);
 void hakios_gpu_ib_dump(const char *why);       /* defined below, called from bsd/dev/hakios.adreno.c */
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -217,8 +219,9 @@ static TUNABLE(uint32_t, gGPULoud, "adreno_loud", 0);
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
-static const uint8_t * gLastIb;                  /* the last submission's first IB, for the hang dump */
+static const uint8_t * gLastIb;                  /* the last submission's first non-empty IB, for the hang dump */
 static uint32_t gLastIbWords;
+static uint64_t gLastIbAddress;                 /* ... and its GPU address, against the CP's CP_IB1_BASE */
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 
 /* The command processor's opcodes that a hung draw is likely to stop on (adreno_pm4.xml). */
@@ -257,21 +260,29 @@ hakios_gpu_ib_dump(const char *why)
 {
 	const uint32_t *ib = (const uint32_t *)gLastIb;
 	uint32_t rem, consumed, from, to;
+	uint64_t cp = hakios_gpu_ib_base();
 
 	if (!gGPULoud || ib == NULL || gLastIbWords == 0) {
+		if (gGPULoud) {
+			IOLog("HakiosGPU: loud: %s: no command buffer of this submission to read (the CP is in %#llx)\n", why,
+			    (unsigned long long)cp);
+		}
 		return;
 	}
 	rem = hakios_gpu_ib_rem();
 	if (rem > gLastIbWords) {
-		IOLog("HakiosGPU: loud: %s: IB rem %u is past the %u words already submitted: not this IB\n", why, rem,
-		    gLastIbWords);
+		IOLog("HakiosGPU: loud: %s: IB rem %u is past the %u words of this submission's IB at %#llx (the CP is in "
+		    "%#llx): not this IB\n", why, rem, gLastIbWords, (unsigned long long)gLastIbAddress,
+		    (unsigned long long)cp);
 		return;
 	}
 	consumed = gLastIbWords - rem;
 	from = consumed > 8 ? consumed - 8 : 0;
 	to = MIN(consumed + 8, gLastIbWords);
-	IOLog("HakiosGPU: loud: %s: at IB dword %u of %u (CP_IB1_REM_SIZE %u, ROQ_AVAIL_IB1 %#x); dwords %u..%u:", why,
-	    consumed, gLastIbWords, rem, hakios_gpu_roq_ib1(), from, to);
+	IOLog("HakiosGPU: loud: %s: at IB dword %u of %u (CP_IB1_REM_SIZE %u, ROQ_AVAIL_IB1 %#x); this submission's IB at "
+	    "%#llx, the CP in %#llx%s; dwords %u..%u:", why, consumed, gLastIbWords, rem, hakios_gpu_roq_ib1(),
+	    (unsigned long long)gLastIbAddress, (unsigned long long)cp,
+	    cp == gLastIbAddress ? " (the same)" : " (NOT the same)", from, to);
 	for (uint32_t k = from; k < to; k++) {
 		IOLog("%s%u:%08x", k == consumed ? " [" : " ", k, ib[k]);
 		if (k == consumed) {
@@ -468,6 +479,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 				absolutetime_to_nanoseconds(mach_absolute_time() - loudBegan, &ns);
 				IOLog("HakiosGPU: loud: fence %u DONE after %llu us (waited %s); fence word %u\n", fence,
 				    ns / NSEC_PER_USEC, waited ? "yes" : "no", hakios_gpu_fence_word());
+				hakios_gpu_state("after the wait", fence);
 			}
 			return true;
 		}
@@ -560,7 +572,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		delay_for_interval(again, NSEC_PER_USEC);
 		IOLockLock(gGPULock);
 	}
-	if (milliseconds >= 1000 && !gGPUReported) {
+	if (milliseconds >= 1000 && (!gGPUReported || gGPULoud)) {
 		gGPUReported = true;
 		hakios_gpu_report("no answer");
 	}
@@ -580,6 +592,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			IOLog("HakiosGPU: loud: fence %u NOT DONE after %llu us (patience %llu ms); fence word %u, last submitted %u; "
 			    "IB rem %u, ROQ_AVAIL_IB1 %#x\n", fence, ns / NSEC_PER_USEC, milliseconds, hakios_gpu_fence_word(),
 			    hakios_gpu_last(), hakios_gpu_ib_rem(), hakios_gpu_roq_ib1());
+			hakios_gpu_state("after the wait", fence);
 		}
 	}
 	return false;
@@ -1814,6 +1827,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	hakios_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
 	gGPUStat.flushing += mach_absolute_time() - began;
 	gGPUStat.buffers += request->nr_bos;
+	/*
+	 * For the hang dump: THIS submission's first command buffer with words in it (a zero-length one is a
+	 * fence-only submit and has nothing to read). Cleared here so a later hang cannot dump a buffer from an
+	 * earlier submission -- which is exactly what the second submission of a boot needs named.
+	 */
+	gLastIb = NULL;
+	gLastIbWords = 0;
+	gLastIbAddress = 0;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
 
@@ -1833,9 +1854,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		addresses[count] = b->address + cmds[i].submit_offset;
 		words[count++] = cmds[i].size / 4;
-		if (count == 1 && b->kernel != NULL) {
+		if (gLastIb == NULL && b->kernel != NULL && cmds[i].size != 0) {
 			gLastIb = b->kernel + cmds[i].submit_offset;
 			gLastIbWords = cmds[i].size / 4;
+			gLastIbAddress = b->address + cmds[i].submit_offset;
 		}
 	}
 	GPU_LOUD("HakiosGPU: loud: submit: client fence field %u, %u command buffers at", request->fence, count);

@@ -667,3 +667,62 @@ Expected:
   `fence 1 DONE`, non-zero readback;
 - per-client `gpu_spaces=1 gpu_table_update=1`: `preamble: TABLE_UPDATE …`
   (four dwords as above) and `preamble: TLBI ASID … for the client's space …`.
+
+## 21. 2026-11-29: the second submission of a boot; the CP left on recycled tables
+
+The working configuration (`gpu_spaces=1 gpu_table_update=1`) completes the
+**first** client's submissions of a boot (draw + readback) and then nothing:
+the second `gl_test` process starts, its first submit is queued, `RPTR` reaches
+`WPTR`, but the fence word does not move and the wait ends at its 2 s cap.
+
+What differs on that submit is not the fence value, not the ring pointers and
+not the space pointer (each is printed now). It is that the *previous* client's
+space was freed: `hakios_gpu_space_free()` zeroed its tables, pushed them on the
+spare list and `kmem_free()`d the struct, while the CP's own page-table pointer
+-- set by the last `CP_SMMU_TABLE_UPDATE` -- still named them. The processor
+writing TTBR0 (`space_load()`) does not move the CP's copy. The next space is
+made from those very pages (LIFO: the freed level-3 tables are reused first),
+so the CP can fetch its ring and IB through pages that are now zeroed or are a
+different level of the new space.
+
+**Fix.** Before the tables are recycled, the core is handed back to
+`core_space` *in the ring*: the same
+`5f/1/0, 53/4/<core root>, EVENT/1/49, 5f/1/1` packet, then a
+`CACHE_FLUSH_TS` fence packet, then `ring_send()` and a 500 ms wait for that
+fence (`ring_core_space_return()`). The old tables are whole while the CP reads
+this (the ring is mapped in them). If the core does not take it, the tables are
+kept instead of zeroed under it, and a line says so.
+
+`gpu_ring_switch=1` is left alone: there the ring's own switch is the
+mechanism. `gpu_table_update=0` (shared space) does nothing extra.
+
+Also: the room check reserved 26 words per submission; the real count is 20
+without the table update and 31 with it (the fence event's five words were not
+counted). Near the ring's end that let `ring()` write past `CP_RB_RPTR` into
+words the core had not read -- suspect (c), closed.
+
+Instrumentation (all `adreno_loud=1`):
+```
+adreno: loud: submit in 0x...: the core is on 0x... (a client's space); a different space: switch before the ring
+adreno: loud: space switch 0x... -> 0x... after N us: SMMU TTBR0 0x... -> 0x... (root 0x..., context 0); ...
+adreno: loud: submission 2 begins: fence 2, ring_at A, ring_sent A, N free (wanted M), RPTR A, WPTR A; fence word 1; space 0x... (a client's, context 0, root/TTBR 0x...); SMMU TTBR0 0x...; 1 IBs, with the table update
+adreno: loud: preamble: TABLE_UPDATE 5f/1/0, 53/4/.../..., EVENT/1/49, 5f/1/1
+adreno: loud: submission 2 fence packet: 46/4/80000004/0x1200040/00000000/2 (word -> 2)
+adreno: loud: submission 2 preamble: ring A..B, K words: A:... ... B-1:...
+adreno: loud: preamble: TLBI ASID 0 for the client's space before ring_send (SMMU TTBR0 0x...)
+adreno: loud: submission 2 queued ... RPTR now A, WPTR now B
+adreno: loud: submission 2, 1 ms on: RPTR B, WPTR B, status ..., fence word 2; SMMU TTBR0 0x...
+HakiosGPU: loud: fence 2 DONE after ... us (waited yes); fence word 2
+adreno: loud: after the wait: fence 2, word 2 (last 2, done); RPTR B WPTR B, ring_at B ring_sent B; IB1 0x... dwords ..., rem 0 (ROQ 0); RBBM 0x1, CP int 0 ...
+```
+
+How the suspects are told apart by those lines:
+- (a) fence page written with the old seqno: `fence packet ... /2 (word -> 2)` but
+  `fence 2 poll` shows `word 1` forever, with `RPTR == WPTR` and `CP int 0`;
+- (b) a space switch not seen: `submit in` says `already current, no switch`
+  although the root differs, or no `TABLE_UPDATE` line on the submission;
+- (c) ring wrap: `submission N begins` has fewer free words than `wanted`, or
+  `ring_at` jumps backwards with `RPTR` ahead of `ring_sent`;
+- (d) stale translation at a reused IOVA: the IB dump names the CP's
+  `CP_IB1_BASE` and says it is `NOT the same` as this submission's IB, and
+  `RBBM` shows CP/HLSQ busy with `CP int 0`.
