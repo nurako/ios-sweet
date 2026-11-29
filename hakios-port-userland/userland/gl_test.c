@@ -449,6 +449,45 @@ main(int argc, char **argv)
 	    PIXEL(width * 85 / 100, height * 22 / 100), PIXEL(width / 2, height * 80 / 100), coloured,
 	    (unsigned)(width * height), (unsigned)((uint64_t)coloured * 100 / (uint64_t)(width * height)));
 
+	/*
+	 * Where the picture is in `shown' (the buffer 0x7f copies, already flipped to top-down and swapped to blue
+	 * first): the same statistics the kernel prints for the panel, so "the readback is wrong" and "the copy is
+	 * wrong" can be told apart from the log alone.
+	 */
+	{
+		unsigned band[24] = { 0 }, rows = 0, min = (unsigned)height, max = 0, on = 0;
+
+		for (int y = 0; y < height; y++) {
+			const uint8_t *row = shown + (size_t)y * (size_t)width * 4;
+			unsigned n = 0;
+
+			for (int x = 0; x < width; x += 4) {
+				n += row[4 * x] > 8 || row[4 * x + 1] > 8 || row[4 * x + 2] > 8;
+			}
+			if (n != 0) {
+				unsigned at = (unsigned)y * 24u / (unsigned)height;
+
+				if ((unsigned)y < min) {
+					min = (unsigned)y;
+				}
+				max = (unsigned)y;
+				rows++;
+				on += n;
+				if (at < 24) {
+					band[at] += n;
+				}
+			}
+		}
+		printf("gl_test: shown (the 0x7f source): %d x %d pitch %d, row 0 = the picture's top; rows %u..%u (%u rows, "
+		    "%u sampled pixels); %u-row bands:", width, height, width * 4, rows != 0 ? min : 0, max, rows, on,
+		    (unsigned)height / 24u);
+		for (unsigned i = 0; i < 24; i++) {
+			printf(" %u", band[i]);
+		}
+		printf("\n");
+		fflush(stdout);
+	}
+
 	step("opening the GPU service again to put the picture on the panel (kHakiosShow 0x7f)");
 	alarm(GL_TEST_TIMEOUT);
 	service = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
@@ -457,6 +496,11 @@ main(int argc, char **argv)
 		return 0;
 	}
 	for (int i = 0; i < seconds * 5; i++) {
+		/*
+		 * `shown' is packed at width*4 (its real pitch) and already top-down (the loop above flipped the GL
+		 * rows), so the copy is row-for-row and `pad' (flags) is 0. A caller handing the GPU surface as it lies
+		 * would pass rowBytes = 4352 and flags = 1 (bottom-up).
+		 */
 		struct show show = { (uint64_t)(uintptr_t)shown, (uint32_t)width, (uint32_t)height, (uint32_t)width * 4, 0 };
 		kern_return_t result = IOConnectCallStructMethod(connection, 0x7f, &show, sizeof(show), NULL, NULL);
 

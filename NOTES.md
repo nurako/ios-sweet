@@ -114,6 +114,30 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: where the picture lands on the panel (and the console on top of it)
+
+The panel copy (`MiniIOMobileFramebufferShow()`, `hakios-port/adapter/hakios_gpu_adapter.c`) was a plain
+row-for-row copy: source row y -> panel row y, top to top, **no Y flip**, source pitch = the caller's
+`rowBytes`, destination pitch = `vinfo.v_rowbytes` (4320), no source or destination offset, height clipped to
+2400. The `row 4352 -> 4320` line in the boot log is step 22's own 2D surface (`TARGET_ROW = 4352`), not
+`gl_test`; `gl_test` copies a packed, already flipped 4320-pitch `shown` buffer, so its panel picture is the
+readback's rows reversed by the test itself. A white pixel in the readback at GL row 2 (the test's "corner")
+therefore appears at panel row 2397 -- **the artefacts at the bottom are the GPU's actual output, displayed
+faithfully**, not a misplaced copy.
+
+New: `panel_stats=1` (on by default with `adreno_loud=1`) scans the source and the panel framebuffer at
+`vinfo.v_baseaddr` (phys 0x9c000000, 1080x2400, 4320) after every copy (first, then every 5 s) and prints,
+for each, the first/last non-black row, the count per 100-row band, the four corner pixels, and how many
+copied rows the console has since repainted (it draws into the same framebuffer; the `0x7f -> 0` line used
+to print after the copy, i.e. text on the picture). `0x7f` SHOW now carries `pad` as flags: bit 0 = the
+source is bottom-up (a GL surface as it lies), and the rows a shorter picture does not cover are cleared so
+the console's old text cannot remain at the bottom. The copy logs every distinct geometry, so step 22's
+4352 and a test's 4320 are both visible. `gl_test` prints the same histogram for its `shown` buffer.
+
+Expected on the next boot (first `gl_test`): `panel stats: source 1080x2400 row 4320: rows ...` and
+`panel after` the same rows and bands as the source, `0 of the 2400 copied rows differ` (if the log was
+quiet); a correct picture has bands non-zero where the triangle is (not all in band 0 or band 23).
+
 ## 2026-11-29 (gpu2) - GPU: hand the CP back to the shared tables before a client's are recycled
 
 Measured state: with `gpu_spaces=1 gpu_table_update=1` the **first** client

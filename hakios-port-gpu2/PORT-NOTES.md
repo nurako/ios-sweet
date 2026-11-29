@@ -726,3 +726,47 @@ How the suspects are told apart by those lines:
 - (d) stale translation at a reused IOVA: the IB dump names the CP's
   `CP_IB1_BASE` and says it is `NOT the same` as this submission's IB, and
   `RBBM` shows CP/HLSQ busy with `CP int 0`.
+
+## 22. 2026-11-29: the panel copy's row mapping, and where a picture lands
+
+`MiniIOMobileFramebufferShow()` (adapter, not the IOKit service) is exactly:
+
+```
+dst = vinfo.v_baseaddr   (VA 0xfffffe000b800000 for phys 0x9c000000), dst pitch = vinfo.v_rowbytes (4320)
+rows = min(height, vinfo.v_height)                      /* 2400 */
+bytes = min(width, vinfo.v_width) * 4, capped by both pitches
+for y in 0..rows-1:  memcpy(dst + y*4320, pixels + y*rowBytes, bytes)
+```
+
+So the old copy mapped **source row y -> panel row y, top to top, no Y flip**, source pitch =
+the caller's `rowBytes`, destination pitch 4320, no offsets. The `row 4352 -> 4320`
+line in the boot log is **step 22's** surface (`TARGET_ROW = 4352`), printed once per boot
+by a `static bool said`, so `gl_test`'s SHOW geometry was never logged. `gl_test` passes
+its `shown` buffer: packed 4320 and already flipped by its own loop (`shown` row 0 = GL row
+height-1, i.e. the picture's top). Therefore the panel picture is the readback with the
+readback's row (2,2) at panel row 2397; **the artefacts at the bottom are the GPU's own
+output at the bottom of the GL frame, shown faithfully** -- not a displaced copy.
+
+Changes:
+- `flags` (`struct hakios_show.pad`): bit 0 = the source rows are bottom-up (a GL render
+  target handed over as it lies); the copy then reads source row `rows-1-y`. Default 0.
+- The rows a shorter picture does not cover are cleared to black (the console's old text
+  used to stay visible there).
+- Every distinct `(width, height, rowBytes, flags)` is logged (up to 8), not once per boot.
+- `panel_stats=1` (default on with `adreno_loud=1`): after the copy, scan the source and
+  the panel and print first/last non-black row, per-100-row band counts, the four corner
+  pixels, and how many copied rows the console has already repainted. This is the
+  camera-free answer to "is it at the bottom / upside down / never written".
+- `0x7f`'s per-request loud lines print for the first two SHOWs only (a line printed after
+  the copy is text the console draws on the picture).
+- `gl_test` prints the same histogram for `shown` before it opens the service.
+
+How to read the histogram on the next boot (`gl_test 6`):
+- correct: source rows and panel-after rows agree, same bands, corners agree, `0 of 2400
+  copied rows differ` (with a quiet log); the triangle covers bands ~1..22, not all in one.
+- at the bottom: panel-after's non-black rows are ~2300..2399 while the source's are spread.
+- upside down: the source and panel band histograms are mirror images (band i <-> 23-i).
+- never written: panel after == panel before, or both all zero; `NO non-black pixel`.
+- console over it: panel-after has non-black rows/beyond the source's max, and
+  `N of 2400 copied rows differ` grows with `adreno_loud` -- the console shares the
+  framebuffer, so this is log text, not the GPU.
