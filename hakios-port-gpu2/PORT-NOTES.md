@@ -808,3 +808,30 @@ gpu_table_update=1 gpu_rptr_shadow=1`. Expect `the CP copies its read position t
 `ring read up to N` from the shadow (N = 9), the first submission's `CP fetch pages: ... every page ...
 translated`, and a second `gl_test` reaching `fence 2 DONE`. `FIRST NOT PRESENT` names the page to map;
 a step-20 address-0 fault means the writeback was not programmed and `gpu_rptr_shadow` must go back to 0.
+
+## 24. 2026-11-29: one reset-and-retry of a parked client IB, and an IB byte diff
+
+Measured: `submission 1, 1 ms on: RPTR 144, WPTR 158, status 0xe51005, CP fault 0, CP int 0`, then
+`IB1 base 0x20488000 dwords 1736 rem 904 (ROQ 228)` and no movement; both waits ~2.1 s; fence word 0.
+The probe's 2D draws work every boot, so this is the client IB only.
+
+- `hakios_gpu_recover()` is now a thin caller of `gpu_core_restart(release, after, upto, blamed)` (the
+  same reset and wake, unchanged order). A retry calls it with `release=false`: the fence word is not
+  moved (moving it would make the client's timed-out wait look successful with zeros) and the space is
+  not blamed. `gpu_retried_fence` makes it once per submission.
+- `gpu_park_retry()` (in `hakios_gpu_stall`): only if the word has not advanced, `CP_HW_FAULT == 0`,
+  `CP_INTERRUPT_STATUS == 0`, and `cp_ib_fence == fence` (the IB record is this submission's). It
+  resubmits the same `cp_ib_address/cp_ib_words` with a new fence and waits <= 1 s. Lines (always):
+  `the first submission parked with no fault; reset and retry`, `... the retry drew (fence N, ...)` or
+  `... the retry parked too (fence N, word ..., IB1 ... rem ...)`; a faulted one prints `... stalled
+  with a fault (CP fault ..., CP int ...): not retried`.
+- `gIbHistory[4]` in `hakios.gpu.cpp`: 4 KiB of each client IB with its fence. `hakios_gpu_ib_compare()`
+  (loud) prints the parked IB's first 32 dwords, then `first difference at +0x%x (dword N): parked
+  xx xx xx xx | completed xx xx xx xx; that dword is CP_... (packet at dword S, L words)` or, when the
+  bytes match, `the IB is IDENTICAL to the one that completed (submission N, B bytes compared): the
+  command content is not the difference -- engine state is`. No completed client IB yet: a line says so.
+- Everything above the retry verdict is behind `adreno_loud`; the STALL/translation verdict lines stay
+  as they were (once per stalled fence).
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1`, run `gl_test`, then a second `gl_test` for the "one that completed" side of the diff.
