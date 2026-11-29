@@ -120,18 +120,15 @@ jobs:
           for t in meson ninja flex; do
             command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
           done
-          # macOS ships /usr/bin/bison 2.3: present, but too old for Mesa's %code.
-          bison_major=$(bison --version 2>/dev/null | head -1 | sed -n 's/.*) \([0-9]*\)\..*/\1/p')
-          if [ -z "$bison_major" ] || [ "$bison_major" -lt 3 ]; then
-            missing="$missing bison"
-          fi
+          # macOS ships /usr/bin/bison 2.3, which is "present" but cannot parse
+          # Mesa's %code directive: install Homebrew's even when /usr/bin/bison exists.
+          brew list bison >/dev/null 2>&1 || missing="$missing bison"
           if [ -n "$missing" ]; then
             echo "brew install$missing"
             brew install $missing
           else
             echo "meson/ninja/bison/flex already installed"
           fi
-          # macOS ships bison 2.3, which cannot parse ir3_parser.y (%code needs >= 2.6)
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
           "$(brew --prefix bison)/bin/bison" --version | head -1
@@ -182,8 +179,8 @@ jobs:
         working-directory: hakios-port-userland
         env:
           # macOS's /usr/bin/bison is 2.3 and cannot parse ir3_parser.y (%code).
-          # Keep it in front for the whole step, so meson records this one.
-          PATH: /opt/homebrew/opt/bison/bin:/usr/local/opt/bison/bin:${{ env.PATH }}
+          # Keep the Homebrew one in front for the whole step, so meson records it.
+          PATH: /opt/homebrew/opt/bison/bin:/usr/local/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
         run: |
           set -o pipefail
           # build-mesa.sh writes this exact digest into out/built-from, from
