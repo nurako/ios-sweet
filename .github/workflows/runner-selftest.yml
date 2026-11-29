@@ -1,0 +1,33 @@
+name: runner selftest
+
+# Cheap check that the local (self-hosted) macOS runner can build this project:
+# toolchain, disk, and the exact paths the kernel job needs. Manual only.
+on:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 10
+    steps:
+      - name: Who am I
+        run: |
+          uname -a
+          sw_vers
+          sysctl -n hw.ncpu hw.memsize 2>/dev/null || true
+
+      - name: Toolchain
+        run: |
+          set -x
+          xcode-select -p || true
+          xcodebuild -version || true
+          clang --version || true
+          command -v git curl python3 make || true
+
+      - name: Disk
+        run: df -h / /Users 2>/dev/null || df -h
+
+      - name: Network to the build's dependencies
+        run: |
+          curl -sSfI https://github.com/blacktop/darwin-xnu-build | head -3
+          curl -sSfI https://archive.mesa3d.org/ | head -3
