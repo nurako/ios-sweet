@@ -21,9 +21,17 @@ on:
   # no push trigger: run manually (`gh workflow run xnu.yml -R nurako/ios-sweet`)
   # so every push does not burn a 100-minute macOS runner
 
+# A dispatch with a different runner or kernel/machine config is a different
+# build, not a newer copy of the same one: do not cancel it. Same-ref, same
+# config dispatches do supersede each other (that is what re-dispatching means).
 concurrency:
-  group: xnu-${{ github.ref }}
+  group: xnu-${{ github.ref }}-${{ inputs.runner }}-${{ inputs.kernel_config }}-${{ inputs.machine_config }}-${{ inputs.macos_version }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
+  # prune superseded dxb caches (DELETE /repos/{owner}/{repo}/actions/caches/{id})
+  actions: write
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
@@ -31,41 +39,59 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
   build:
     # ---------------------------------------------------------------------
     # Caching (repeat builds of the same tree)
     #
-    # A cold run is ~12m45s: 1m48s KDK download+install, ~11m50s build.sh
-    # (run 45735232511). Two caches remove most of that on a repeat run:
+    # Measured cold run (46157605089, macos-15-intel): KDK cache restore 1m11s,
+    # KDK install 43s, dxb fetch 2s, Deps 38s, build.sh 13m35s, KDK stash 1m42s,
+    # dxb cache save 1m34s. On the self-hosted VM (46242110803) build.sh is
+    # 4m02s because everything is already on disk.
     #
-    #   * .cache-kdk/KDKs - the installed 13.5 KDK.tar; ~1m45s.
+    # Two caches remove most of that on a repeat run:
+    #
+    #   * .cache-kdk/KDKs - the installed 13.5 KDK.tar; ~825 MB, restore
+    #     32-76s + copy 15-51s. Saved once, from the run that installed it:
+    #     `Stash KDK for the cache` only runs when the KDK cache missed. It
+    #     used to copy 825 MB back out of /Library on every run (30-102s) to
+    #     re-upload an identical, immutable cache entry.
     #   * dxb              - blacktop's checkout, xnu source + patches, and
     #                        build/xnu.obj + fakeroot. build.sh skips the
     #                        compile when build/xnu.obj/kernel.<type> exists,
     #                        so a hit is mostly `make` deciding it is current.
-    #
-    # Expected: ~2-4 min on a hit (cache download + build.sh's checks),
-    # saving ~8-10 macOS minutes. The exact number depends on the runner's
-    # cache throughput and whether any source file's mtime is newer.
+    #                        ~450 MB, saved only after a successful build and
+    #                        only when the restore missed.
     #
     # Staleness is the risk and the key is deliberately strict: dxb SHA +
     # hash of every xnu/patches/*.patch and *.sh + all workflow inputs
-    # (kernel/machine config, macOS version, keep-going) + the workflow file
-    # itself. Any change is a cache miss, so a build can never reuse objects
-    # from older patches. On a hit the numbered patches are NOT re-applied
-    # (they are already in the cached source); the tree's HEAD and patch
-    # hash are re-checked first. Empty/failed caches are harmless: the fetch
-    # step runs and produces a fresh dxb. GitHub evicts caches over 10 GB;
-    # a miss only means the old build time comes back.
+    # (kernel/machine config, macOS version) + the workflow file itself. Any
+    # change is a cache miss, so a build can never reuse objects from older
+    # patches. keep_going is NOT part of the key: it only adds `-k` to
+    # MAKEFLAGS, and a run that leaves a broken kernel fails (and therefore
+    # does not save). On a hit the numbered patches are not re-applied (they
+    # are already in the cached source); the tree's HEAD and patch hash are
+    # re-checked first. Empty/failed caches are harmless: the fetch step runs
+    # and produces a fresh dxb.
+    #
+    # GitHub's per-repo cache quota is 10 GB. Twenty dxb trees at ~450 MB
+    # filled it (10,256 MB measured 2026-11-29), so the newest tree was evicted
+    # by the next run's save and hosted runs never got a hit. `Prune
+    # superseded dxb caches` deletes all but the two most recently used dxb
+    # entries after saving, so the tree that the next dispatch needs survives.
     # ---------------------------------------------------------------------
     # macOS 14 runners were retired from GitHub Actions on 2026-11-02, so the
     # Xcode 15 / iig 15 toolchain is gone.  macos-15 is arm64 (what the last
     # working macos-14-arm64 image was) but ships Xcode 16, whose iig emits
     # IORPC.kernelContent - added to both xnu IORPC.h copies by patch 0095.
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120
+    # Cold hosted worst case measured 20m16s end to end; 60 min leaves room
+    # for a slow image or a `-k` run full of errors without letting a hung
+    # step hold a runner for two hours.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -74,7 +100,7 @@ jobs:
         # multi-gigabyte KDK to the Actions cache only slows it down.
         if: ${{ inputs.runner != 'self-hosted' }}
         id: kdk-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .cache-kdk/KDKs
           key: kdk-${{ runner.os }}-${{ env.MACOS_VERSION }}-v1
@@ -84,16 +110,16 @@ jobs:
         run: |
           # The cache is runner-owned; build.sh looks for root-owned KDKs.
           sudo mkdir -p /Library/Developer/KDKs
-          sudo cp -R .cache-kdk/KDKs/. /Library/Developer/KDKs/
+          time sudo cp -R .cache-kdk/KDKs/. /Library/Developer/KDKs/
           ls -d /Library/Developer/KDKs/*
 
       - name: Restore dxb build cache
         if: ${{ inputs.runner != 'self-hosted' }}
         id: dxb-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: dxb
-          key: dxb-${{ runner.os }}-${{ env.DXB_SHA }}-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-${{ inputs.keep_going }}-${{ hashFiles('xnu/patches/*.patch', 'xnu/patches/*.sh', '.github/workflows/xnu.yml') }}
+          key: dxb-${{ runner.os }}-${{ env.DXB_SHA }}-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-${{ hashFiles('xnu/patches/*.patch', 'xnu/patches/*.sh', '.github/workflows/xnu.yml') }}
 
       - name: Fetch build script
         if: steps.dxb-cache.outputs.cache-hit != 'true'
@@ -136,12 +162,33 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # Install only what is missing. `brew install` on the self-hosted
+          # macOS 26/x86_64 VM has no bottles: it compiled cmake from source
+          # and this step sat for 62 minutes (run 46232972420) before being
+          # cancelled. Missing tools on that runner are a host problem, not
+          # something to rebuild inside CI.
+          missing=""
+          for t in jq gum cmake ninja; do
+            command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+          done
+          # build.sh runs under bash and arrays/`local -a` want the brew one,
+          # not /bin/bash 3.2. -x on /bin/bash would wrongly report success.
+          brew --prefix bash >/dev/null 2>&1 || missing="$missing bash"
+          if [ -n "$missing" ]; then
+            if [ "${{ inputs.runner }}" = "self-hosted" ]; then
+              echo "::error::self-hosted runner is missing:$missing - install them with brew on the VM once (no bottles for macOS 26 x86_64, so this would compile for an hour)"
+              exit 1
+            fi
+            echo "brew install$missing"
+            brew install $missing
+          else
+            echo "all build dependencies already installed"
+          fi
           # build.sh only checks that xcodes exists; do not need root for that
           mkdir -p "$HOME/bin"
           printf '#!/bin/sh\nexit 0\n' > "$HOME/bin/xcodes"
           chmod +x "$HOME/bin/xcodes"
-          echo "$HOME/bin" >> "$GITHUB_PATH"
+          grep -qx "$HOME/bin" "$GITHUB_PATH" || echo "$HOME/bin" >> "$GITHUB_PATH"
           sw_vers
           # The runner image ships Xcode at /Applications/Xcode.app (no version
           # suffix on the self-hosted VM) or Xcode_16.app (GitHub's image); use
@@ -178,21 +225,13 @@ jobs:
           fi
           echo "all ios-sweet patches applied"
 
-      - name: Stash KDK for the cache
-        if: always() && !cancelled() && inputs.runner != 'self-hosted' 
-        run: |
-          if [ -d /Library/Developer/KDKs ]; then
-            mkdir -p .cache-kdk
-            sudo rm -rf .cache-kdk/KDKs
-            sudo cp -R /Library/Developer/KDKs .cache-kdk/
-            sudo chown -R "$USER" .cache-kdk
-          fi
-
       - name: Package build tree for local compiles
-        if: always()
+        # Generated headers, config option headers, mig output and the patched
+        # source: enough to re-run any single compile command from the log
+        # locally. Only worth uploading from a successful build - on a failed
+        # or cancelled run dxb/build/xnu.obj does not exist and tar failed.
+        if: success()
         run: |
-          # Generated headers, config option headers, mig output and the patched
-          # source: enough to re-run any single compile command from the log locally.
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           mkdir -p sdk-kernel-platform
           cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
@@ -204,11 +243,62 @@ jobs:
           ls -la buildtree.tgz
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
           name: xnu-buildtree
           path: buildtree.tgz
           retention-days: 7
+
+      - name: Save dxb build cache
+        # Only after a complete, verified build, and only when this run had to
+        # build the tree. Saving a tree from a failed `-k` run (or re-saving an
+        # identical cache) burns 450 MB of a 10 GB quota and 60-100s of zstd.
+        if: ${{ success() && inputs.runner != 'self-hosted' && steps.dxb-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: dxb
+          key: dxb-${{ runner.os }}-${{ env.DXB_SHA }}-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-${{ hashFiles('xnu/patches/*.patch', 'xnu/patches/*.sh', '.github/workflows/xnu.yml') }}
+
+      - name: Prune superseded dxb caches
+        if: ${{ success() && inputs.runner != 'self-hosted' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: "2"
+        run: |
+          # Keep the two most recently used dxb-* entries (the one just saved
+          # and the previous patch set) and delete the rest. The KDK, Theos and
+          # Mesa caches are skipped: they are small and shared by every config.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" \
+            --jq '.actions_caches[] | select(.key|startswith("dxb-")) | [.id, .key, .last_accessed_at] | @tsv' \
+            | sort -t$'\t' -k3,3r \
+            | awk -F'\t' -v keep="$KEEP" 'NR > keep { print $1 "\t" $2 }' \
+            > /tmp/prune.tsv
+          cut -f2 /tmp/prune.tsv | sed 's/^/deleting /'
+          cut -f1 /tmp/prune.tsv | while read -r id; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" >/dev/null || true
+          done
+          echo "kept the $KEEP newest dxb caches"
+
+      - name: Stash KDK for the cache
+        # Only when this run installed the KDK. Re-copying 825 MB out of the
+        # system directory to re-upload a cache entry that already exists cost
+        # 30-102s per hosted run.
+        id: kdk-stash
+        if: always() && !cancelled() && inputs.runner != 'self-hosted' && steps.kdk-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -d /Library/Developer/KDKs ]; then
+            mkdir -p .cache-kdk
+            sudo rm -rf .cache-kdk/KDKs
+            sudo cp -R /Library/Developer/KDKs .cache-kdk/
+            sudo chown -R "$USER" .cache-kdk
+          fi
+
+      - name: Save KDK cache
+        if: always() && !cancelled() && inputs.runner != 'self-hosted' && steps.kdk-cache.outputs.cache-hit != 'true' && steps.kdk-stash.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache-kdk/KDKs
+          key: kdk-${{ runner.os }}-${{ env.MACOS_VERSION }}-v1
 
       - name: Inspect closed KDK support libs
         if: always()
