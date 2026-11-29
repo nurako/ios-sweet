@@ -100,7 +100,8 @@ extern volatile bool hakios_screen_off;         /* bsd/dev/hakios.cpufreq.c */
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
 void hakios_gpu_screen(bool on);
-void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
+void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes,
+    uint32_t flags);
 }
 
 /* Linux's include/uapi/drm/msm_drm.h and drm.h: the requests' numbers and structures. */
@@ -219,6 +220,7 @@ static TUNABLE(uint32_t, gGPULoud, "adreno_loud", 0);
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
+static uint32_t gPanelShows;                    /* 0x7f SHOWs: only the first two are logged (the console paints the panel) */
 static const uint8_t * gLastIb;                  /* the last submission's first non-empty IB, for the hang dump */
 static uint32_t gLastIbWords;
 static uint64_t gLastIbAddress;                 /* ... and its GPU address, against the CP's CP_IB1_BASE */
@@ -2073,6 +2075,7 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 {
 	uint64_t size = (uint64_t) request->rowBytes * request->height;
 	uint8_t * pixels;
+	uint32_t flags = request->pad;
 	IOReturn ret = kIOReturnSuccess;
 
 	if (request->width == 0 || request->width > 4096 || request->height == 0 || request->height > 4096 ||
@@ -2083,6 +2086,17 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 	if (size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
+	if ((flags & ~1u) != 0) {
+		GPU_LOUD("HakiosGPU: loud: panel copy flags %#x: only bit 0 (a bottom-up source) is used\n", flags);
+		flags &= 1u;
+	}
+	/*
+	 * The surface's own pitch and height, not a guess from its width: a GPU surface aligned to 64 bytes has
+	 * rowBytes 4352 for 1080 pixels (see TARGET_ROW in hakios.adreno.c), a packed CPU image 4320. show() hands
+	 * both through verbatim, and `flags & 1` says the rows are bottom-up (a GL render target as it lies).
+	 */
+	GPU_LOUD("HakiosGPU: loud: panel copy %ux%u, %u bytes a row%s (%llu bytes)\n", request->width, request->height,
+	    request->rowBytes, (flags & 1u) ? ", bottom-up" : ", top-down", (unsigned long long) size);
 	pixels = (uint8_t *) IOMallocData(size);
 	if (pixels == NULL) {
 		return kIOReturnNoMemory;
@@ -2092,9 +2106,10 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 		    (unsigned long long) request->pixels);
 		ret = kIOReturnVMError;
 	} else {
-		MiniIOMobileFramebufferShow(pixels, request->width, request->height, request->rowBytes);
+		MiniIOMobileFramebufferShow(pixels, request->width, request->height, request->rowBytes, flags);
 	}
 	IOFreeData(pixels, size);
+	gPanelShows++;
 	return ret;
 }
 
@@ -2241,8 +2256,10 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			IOLog("HakiosGPU: loud: request 0x7e SURFACE %u, handle %#x\n", r.surface.surface, r.surface.handle);
 			break;
 		case kHakiosShow:
-			IOLog("HakiosGPU: loud: request 0x7f SHOW %u x %u, %u bytes a row\n", r.show.width, r.show.height,
-			    r.show.rowBytes);
+			if (gPanelShows < 2) {
+				IOLog("HakiosGPU: loud: request 0x7f SHOW %u x %u, %u bytes a row, flags %#x\n", r.show.width,
+				    r.show.height, r.show.rowBytes, r.show.pad);
+			}
 			break;
 		default:
 			IOLog("HakiosGPU: loud: request %#x, %zu bytes\n", selector, size);
@@ -2389,6 +2406,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		} else if (selector == kHakiosSurface) {
 			IOLog("HakiosGPU: loud: request 0x7e -> %#x in %llu us: handle %u, %llu bytes\n", ret, ns / NSEC_PER_USEC,
 			    r.surface.handle, (unsigned long long) r.surface.size);
+		} else if (selector == kHakiosShow) {
+			/*
+			 * (a line printed after the copy is text the console draws ON the picture: the show loop repeats
+			 * five times a second, so the first two are enough to see the request and the result)
+			 */
+			if (gPanelShows < 2) {
+				IOLog("HakiosGPU: loud: request 0x7f -> %#x in %llu us\n", ret, ns / NSEC_PER_USEC);
+			}
 		} else {
 			IOLog("HakiosGPU: loud: request %#x -> %#x in %llu us\n", selector, ret, ns / NSEC_PER_USEC);
 		}
