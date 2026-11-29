@@ -134,6 +134,7 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 static int say(const char *format, ...) __printflike(1, 2);
 static void cp_rptr_shadow_enable(uint32_t seed);      /* (the CP's read position to memory; step_core_start) */
 static uint32_t cp_rptr(void);                         /* (the CP's read position, register or its memory shadow) */
+static int ring_fence_packet_at(uint32_t fence, uint32_t end, uint32_t *words);
 
 static int
 say(const char *format, ...)
@@ -4977,8 +4978,40 @@ cp_map_block(struct gpu_space *space, const struct gpu_block *block, uint64_t at
 #define CP_LAST_IBS             16
 static uint64_t cp_ib_address[CP_LAST_IBS];
 static uint32_t cp_ib_words[CP_LAST_IBS], cp_ib_count;
-static uint32_t cp_ib_fence;            /* (the submission those IBs are; gpu_park_retry() only retries this one) */
+static uint32_t cp_ib_fence;            /* (the submission those IBs are; the newest, for the report) */
 static bool cp_first_dump;
+
+/*
+ * Each of the last few submissions with the IB list it was actually given (with gpu_ib_chunks=1 that is the chunk
+ * list, which is what must be re-emitted on a retry -- resubmitting a chunk list recorded for a *later* submission
+ * retried the readback when the draw had parked) and the ring range it occupies. The ring range is what the tail
+ * check must compare against: `ring_at` is where the ring ends *now*, which is a later submission's end after one
+ * more queueing or a retry, and comparing this submission's fence packet against it is what made a correct ring write
+ * read as "THE RING WRITE IS THE BUG".
+ */
+#define CP_SUBMISSIONS          8
+static struct cp_submission {
+	uint32_t fence;
+	uint32_t count;                 /* how many IBs the submission was given */
+	uint32_t kept;                  /* ... of those, how many are in address[]/words[] (a retry needs them all) */
+	uint64_t address[CP_LAST_IBS];
+	uint32_t words[CP_LAST_IBS];
+	uint32_t ring_from, ring_to;
+} cp_submissions[CP_SUBMISSIONS];
+static uint32_t cp_submission_next;
+
+static struct cp_submission *
+cp_submission_of(uint32_t fence)
+{
+	for (uint32_t k = 0; k < CP_SUBMISSIONS; k++) {
+		struct cp_submission *sub = &cp_submissions[(cp_submission_next + CP_SUBMISSIONS - 1 - k) % CP_SUBMISSIONS];
+
+		if (sub->fence == fence && sub->fence != 0) {
+			return sub;
+		}
+	}
+	return NULL;
+}
 
 /*
  * The CP's translation state: the SMMU context it uses, its global stream table, the CP's ring/SQE bases and the pages
@@ -5374,6 +5407,22 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 		cp_ib_address[i] = addresses[i];
 		cp_ib_words[i] = words[i];
 	}
+	{
+		/* (this submission's own list and ring range: what a retry re-emits and what its tail check compares) */
+		struct cp_submission *sub = &cp_submissions[cp_submission_next];
+
+		bzero(sub, sizeof(*sub));
+		sub->fence = gpu_fence;
+		sub->count = count;
+		sub->kept = cp_ib_count;
+		sub->ring_from = ring_from;
+		sub->ring_to = ring_at;         /* (set again after ring_send(): this is only the start) */
+		for (uint32_t i = 0; i < cp_ib_count; i++) {
+			sub->address[i] = cp_ib_address[i];
+			sub->words[i] = cp_ib_words[i];
+		}
+		cp_submission_next = (cp_submission_next + 1) % CP_SUBMISSIONS;
+	}
 	if (!cp_first_dump) {
 		/*
 		 * The first client submission: make sure every page the CP can fetch for the ring, the microcode and the
@@ -5502,6 +5551,35 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 		    gpu_space_now != NULL ? "the client's" : "the shared", (unsigned long long)hakios_gpu_ttbr());
 	}
 	ring_send();
+	{
+		/* (the submission's range ends where the emitter stopped, now that everything is written) */
+		struct cp_submission *sub = cp_submission_of(gpu_fence);
+
+		if (sub != NULL) {
+			sub->ring_to = ring_at;
+		}
+	}
+	if (adreno_loud) {
+		/*
+		 * The emitter's own check, at the one moment `ring_at` is certainly this submission's end: the completion
+		 * packet must be the last thing in the ring. The stall reports the same against the recorded range; if the
+		 * two ever disagree, the bookkeeping moved, not the write.
+		 */
+		uint32_t w[8];
+		int at = ring_fence_packet_at(gpu_fence, ring_at, w);
+
+		if (at >= 0 && at + 4 == 7) {
+			printf("adreno: loud: submission %u: the fence packet is the last thing in the ring (words %u..%u)\n",
+			    gpu_fence, ring_from, ring_at);
+		} else {
+			printf("adreno: loud: submission %u: THE FENCE PACKET IS NOT THE RING'S TAIL (found %d, last is 3):",
+			    gpu_fence, at);
+			for (uint32_t k = 0; k < 8; k++) {
+				printf(" %08x", w[k]);
+			}
+			printf("\n");
+		}
+	}
 	/*
 	 * A write pointer written while the core is busy is a doorbell: if the core is
 	 * between submissions it can be missed. RPTR says whether the core took it; if
@@ -5874,6 +5952,7 @@ void hakios_gpu_ib_compare(uint32_t fence);     /* iokit/Kernel/hakios.gpu.cpp: 
 static void
 gpu_park_retry(uint32_t fence)
 {
+	struct cp_submission *sub = cp_submission_of(fence);
 	uint32_t fault, cpint, retry;
 
 	if (!gpu_kept || gpu_asleep || !core_runs || fence == 0 || fence == gpu_retried_fence) {
@@ -5882,8 +5961,13 @@ gpu_park_retry(uint32_t fence)
 	if (hakios_gpu_done(fence)) {
 		return;                                 /* (the word already advanced: nothing parked) */
 	}
-	if (cp_ib_fence != fence || cp_ib_count == 0) {
-		return;                                 /* (not the submission the IB record holds: do not guess) */
+	if (sub == NULL || sub->count == 0) {
+		return;                                 /* (no record of that submission's IBs: do not guess) */
+	}
+	if (sub->kept < sub->count) {
+		printf("adreno: gpu: submission %u has %u IBs, only %u kept: not retried (a partial re-run would not be the "
+		    "same submission)\n", fence, sub->count, sub->kept);
+		return;
 	}
 	fault = rd(gpu.base + CP_HW_FAULT);
 	cpint = rd(gpu.base + CP_INTERRUPT_STATUS);
@@ -5901,8 +5985,13 @@ gpu_park_retry(uint32_t fence)
 		printf("adreno: gpu: ... the retry was not made: the GPU did not come back\n");
 		return;
 	}
-	/* (the same command buffers, the same space; a new fence number, so the client's old one is done when this is) */
-	retry = gpu_submit(NULL, cp_ib_address, cp_ib_words, cp_ib_count);
+	/*
+	 * The same IB list THAT submission was given -- with gpu_ib_chunks=1 that is its chunk list, not the newest
+	 * submission's (before, a stall of the draw retried whatever was queued last, i.e. the readback), and not one
+	 * coalesced IB (the chunk boundaries were part of what was being tested). A new fence number, so the client's old
+	 * one is done when this is.
+	 */
+	retry = gpu_submit(NULL, sub->address, sub->words, sub->kept);
 	if (retry == 0) {
 		printf("adreno: gpu: ... the retry was not taken (the ring had no room)\n");
 		return;
@@ -5911,8 +6000,8 @@ gpu_park_retry(uint32_t fence)
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
 	if (hakios_gpu_done(retry)) {
-		printf("adreno: gpu: ... the retry drew (fence %u, %u command buffer(s), %s)\n", retry, cp_ib_count,
-		    "the client's next wait finds its frame");
+		printf("adreno: gpu: ... the retry drew (fence %u, %u IB(s) of submission %u re-emitted, %s)\n", retry,
+		    sub->kept, fence, "the client's next wait finds its frame");
 	} else {
 		printf("adreno: gpu: ... the retry parked too (fence %u, word %u, IB1 %#llx rem %u): the command content is "
 		    "the same and the pipeline parks again\n", retry, hakios_gpu_fence_word(),
@@ -5921,43 +6010,55 @@ gpu_park_retry(uint32_t fence)
 }
 
 /*
- * Whether the submission's completion packet really is the last thing in the ring, and where the CP's queues stand.
- * A submission that consumed its IB (`rem 0`) but left the fence word alone is one of two things: the ring's tail was
- * never written where the CP looks (the write is the bug), or it was, and the CP has not executed it (the CP is the
- * bug). The tail is 8 dwords ending at `ring_at`; the fence event is `46/4/<CACHE_FLUSH_TS|IRQ>/<scratch+0x40>/0/
- * <fence>`, five words, so it must start exactly 5 words before the end. Called from hakios_gpu_stall() (printed
- * always, as the rest of the stall decoding).
+ * Where the completion packet of `fence` is among the 8 ring words ending at `end` (3: the last thing in the ring,
+ * its 5 words being the last 5). The 8 words are copied into `words` either way. -1: not there.
+ */
+static int
+ring_fence_packet_at(uint32_t fence, uint32_t end, uint32_t *words)
+{
+	uint32_t from = (end + RING_WORDS - 8) % RING_WORDS;
+
+	for (uint32_t k = 0; k < 8; k++) {
+		words[k] = ((const uint32_t *)core_ring.memory)[(from + k) % RING_WORDS];
+	}
+	for (uint32_t k = 0; k + 4 < 8; k++) {
+		if ((words[k] >> 28) == 7 && ((words[k] >> 16) & 0x7f) == 0x46 && (words[k] & 0x3fff) == 4 &&
+		    words[k + 2] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && words[k + 3] == 0 && words[k + 4] == fence) {
+			return (int)k;
+		}
+	}
+	return -1;
+}
+
+/*
+ * Whether the submission's completion packet really is the last thing in its ring range, and where the CP's queues
+ * stand. The range is the one recorded when the submission was emitted (cp_submission_of()), not `ring_at`: after a
+ * later submission or a retry, `ring_at` is another submission's end, and comparing this one's fence packet against it
+ * says "the ring write is the bug" about a ring write that was right. Called from hakios_gpu_stall() (always).
  */
 static void
 ring_tail_say(uint32_t fence)
 {
-	uint32_t tail[8], from = (ring_at + RING_WORDS - 8) % RING_WORDS;
-	int found = -1;
-	bool at_tail = false;
+	struct cp_submission *sub = cp_submission_of(fence);
+	uint32_t words[8], end = sub != NULL ? sub->ring_to : ring_at;
+	int found = ring_fence_packet_at(fence, end, words);
 
+	printf("adreno: STALL: submission %u's ring range is %s%u..%u (ring_at is %u%s):", fence,
+	    sub != NULL ? "" : "unknown, using ", sub != NULL ? sub->ring_from : (end + RING_WORDS - 8) % RING_WORDS, end,
+	    ring_at, sub != NULL && sub->ring_to == ring_at ? "" : ", a later submission's end");
 	for (uint32_t k = 0; k < 8; k++) {
-		tail[k] = ((const uint32_t *)core_ring.memory)[(from + k) % RING_WORDS];
-		if ((tail[k] >> 28) == 7 && ((tail[k] >> 16) & 0x7f) == 0x46 && (tail[k] & 0x3fff) == 4 &&
-		    k + 4 < 8 && tail[k + 2] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && tail[k + 3] == 0 &&
-		    tail[k + 4] == fence) {
-			found = k;
-			at_tail = k + 4 == 7;
-		}
-	}
-	printf("adreno: STALL: ring tail %u..%u:", from, ring_at);
-	for (uint32_t k = 0; k < 8; k++) {
-		printf(" %08x", tail[k]);
+		printf(" %08x", words[k]);
 	}
 	printf("\n");
 	if (found >= 0) {
 		printf("adreno: STALL: the fence event for submission %u is %s (%u word(s) after it); %s\n", fence,
-		    at_tail ? "the LAST packet in the ring" : "in the ring but NOT at its end",
-		    at_tail ? 0 : (uint32_t)(7 - (found + 4)),
-		    at_tail ? "the ring write is right: the CP is not executing the tail" :
+		    found + 4 == 7 ? "the LAST packet in its ring range" : "in its ring range but NOT at its end",
+		    found + 4 == 7 ? 0 : (uint32_t)(7 - (found + 4)),
+		    found + 4 == 7 ? "the ring write is right: the CP is not executing the tail" :
 		    "THE RING WRITE IS THE BUG: words after the fence event");
 	} else {
-		printf("adreno: STALL: the fence event for submission %u is NOT in the last 8 ring dwords: THE RING WRITE IS "
-		    "THE BUG (or ring_at is not where this submission ends)\n", fence);
+		printf("adreno: STALL: the fence event for submission %u is NOT in the last 8 words of its ring range: THE RING "
+		    "WRITE IS THE BUG (the emitter wrote something else there)\n", fence);
 	}
 	printf("adreno: STALL: CP queues (A6xx map): IB1 dwords %u rem %u; IB2 base %#llx dwords %u rem %u; ROQ avail "
 	    "RB %u IB1 %u IB2 %u MRB %u (in dwords); IB1 read/write %u/%u; MEQ/CSQ/STAT are a3xx/a5xx names, no A6xx "
@@ -5977,6 +6078,7 @@ ring_tail_say(uint32_t fence)
 void
 hakios_gpu_stall(uint32_t fence)
 {
+	struct cp_submission *sub = cp_submission_of(fence);
 	static uint32_t said;
 	uint32_t context = smmu_context(&core_space);
 
@@ -5998,7 +6100,8 @@ hakios_gpu_stall(uint32_t fence)
 	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_PROTECT_STATUS));
 	/* (the completion packet at the ring's tail, and the queues; always, as the rest of the stall decoding) */
 	ring_tail_say(fence);
-	cp_translation_dump("a stalled submission", cp_ib_address, cp_ib_words, cp_ib_count);
+	cp_translation_dump("a stalled submission", sub != NULL ? sub->address : cp_ib_address,
+	    sub != NULL ? sub->words : cp_ib_words, sub != NULL ? sub->count : cp_ib_count);
 	/* (file:line of the dwords: the parked IB against the last one that completed; loud) */
 	hakios_gpu_ib_compare(fence);
 	/* (the reset and one retry; its verdict always prints) */

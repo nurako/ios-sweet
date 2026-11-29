@@ -114,6 +114,35 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: the chunk path's ring write is right; the tail check and the retry were not
+
+The phone's log (`submission 1: 8 chunk(s)`, `submission 2: 1 chunk(s)`, `ring_at 223`, `IB1 ... dwords 256 rem 63`)
+and a replay of the emitter's exact call sequence give: submission 1 = 64 words (11 table + 4 time + 2 + 2 + 8x4 IB +
+2 invalidate + 4 time + 2 scratch + 5 fence), submission 2 = 36 words, ending at 123 + 64 + 36 = **223**, with the
+completion packet in words 218..222 -- **the last five**. So there is no arithmetic or ordering bug in the chunk
+path: `wanted` (22 + 11 + 4*count, minus nothing for gpu_exact=0 because the reservation keeps the WFI word) is
+never short, each chunk packet is 4 words (header + address-lo/hi + size), and nothing is emitted after the fence
+event. `rem 63` inside a 256-dword chunk also says the CP *fetched* the chunk and parked in the pipeline.
+
+What was wrong was the diagnostic and the retry:
+
+- `ring_tail_say()` compared the fence packet against the last 8 words ending at **`ring_at`** -- "where the ring
+  ends now", which is a later submission's (or a retry's) end. In this log the readback is queued behind the parked
+  draw, so the draw's stall checks the readback's tail. It now uses the range recorded for **that submission**, set
+  after `ring_send()` (the first cut recorded `ring_to` before the emission -- a real bookkeeping bug), and says
+  when `ring_at` has moved past it.
+- **The emitter self-checks at submit time** (loud): `submission N: the fence packet is the last thing in the ring`
+  or `THE FENCE PACKET IS NOT THE RING'S TAIL (found X, last is 3)` with the 8 words -- at the one moment `ring_at`
+  is certainly that submission's end, so an emitter fault and a moved-`ring_at` can never be confused again.
+- **The retry re-emits the IB list recorded for the fence that parked** (`cp_submission_of(fence)`), which with
+  `gpu_ib_chunks=1` is that submission's chunk list -- before, it resubmitted whatever was queued last (the phone's
+  retry re-ran the readback's single chunk, not the draw's 8). If the list was truncated by the 16-IB record, it
+  refuses with a line rather than re-running a partial submission.
+
+Boot as before: `... gpu_ib_chunks=1 gpu_exact=0`, then `gl_test`. Look for `submission 1: the fence packet is the
+last thing in the ring (words 123..187)`, and on a stall `submission 1's ring range is ... 123..187` (not "a later
+submission's end"), then `the retry drew (fence N, 8 IB(s) of submission 1 re-emitted, ...)`.
+
 ## 2026-11-29 (gpu2) - GPU: the chunk experiment (`gpu_ib_chunks=1`) and the ring-tail decode
 
 The clean-every-BO build still parks, sometimes after exactly 256 dwords (1 KiB, one CP IB prefetch) and sometimes
