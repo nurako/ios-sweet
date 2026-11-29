@@ -98,6 +98,7 @@ extern void glDeleteShader(GLuint shader);
 
 /* ---- Objective-C without a .m file (as ca_probe.c does it) -------------------------------------- */
 
+#if !defined(CGPoint_h) && !defined(CGFLOAT_DEFINED) && !__COREFOUNDATION_CGGEOMETRY__
 typedef struct {
 	double x, y;
 } CGPoint;
@@ -108,6 +109,7 @@ typedef struct {
 	CGPoint origin;
 	CGSize size;
 } CGRect;
+#endif
 
 static id
 send_id(id object, const char *selector)
