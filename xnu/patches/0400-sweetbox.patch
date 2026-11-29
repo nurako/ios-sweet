@@ -173,7 +173,6 @@ index 0000000..571cc0f
 +	"private/var/mobile/",
 +	"usr/libexec/sweet-autorun",
 +	"usr/local/bin/",
-+	"usr/local/lib/",
 +	"var/local/bin/",
 +	"usr/local/lib/",
 +	"System/Library/LaunchDaemons/",
