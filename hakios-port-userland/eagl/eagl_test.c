@@ -394,7 +394,8 @@ main(int argc, char **argv)
 	}
 	printf("eagl_test: done: %u frames, %u presented in %llu ms; %s\n", frames, presented,
 	    (unsigned long long)(now_ms() - began),
-	    getenv("EAGL_SHOW_PANEL") != NULL ? "the last frame is on the panel (0x7f)" : "no panel copy");
+	    getenv("EAGL_SHOW_PANEL") != NULL ? "the last frame went to HakiosGPU 0x7f (see hakios-show: for the kernel's answer)"
+	                                      : "no panel copy");
 
 	glDeleteFramebuffers(1, &framebuffer);
 	glDeleteRenderbuffers(1, &renderbuffer);
