@@ -4780,6 +4780,8 @@ table_with_phys(struct gpu_space *space, uint64_t phys)
 	return NULL;
 }
 
+static bool space_walk_loud = true;     /* (a whole buffer's pages: the answer, not every level of it) */
+
 static void
 entry_say(const char *level, uint32_t index, uint64_t entry)
 {
@@ -4808,7 +4810,7 @@ space_walk(struct gpu_space *space, uint64_t address, const char *what, uint64_t
 
 	*out = 0;
 	if (space == NULL || space->root == NULL) {
-		if (adreno_loud) {
+		if (adreno_loud && space_walk_loud) {
 			printf("adreno: loud: walk %#llx (%s): no known space has this TTBR0 root\n",
 			    (unsigned long long)address, what);
 		}
@@ -4816,7 +4818,7 @@ space_walk(struct gpu_space *space, uint64_t address, const char *what, uint64_t
 	}
 	table = space->root;
 	entry = table_entry(table, l1);
-	if (adreno_loud) {
+	if (adreno_loud && space_walk_loud) {
 		printf("adreno: loud: walk %#llx (%s):", (unsigned long long)address, what);
 		entry_say("L1", l1, entry);
 	}
@@ -4828,14 +4830,14 @@ space_walk(struct gpu_space *space, uint64_t address, const char *what, uint64_t
 		return 1;
 	}
 	if ((table = table_with_phys(space, entry & PTE_ADDRESS)) == NULL) {
-		if (adreno_loud) {
+		if (adreno_loud && space_walk_loud) {
 			printf(" -> the L2 table 0x%llx is not one of this space's\n",
 			    (unsigned long long)(entry & PTE_ADDRESS));
 		}
 		return 0;
 	}
 	entry = table_entry(table, l2);
-	if (adreno_loud) {
+	if (adreno_loud && space_walk_loud) {
 		entry_say(" L2", l2, entry);
 	}
 	if ((entry & 1) == 0 || (entry & 3) == 2) {
@@ -4846,14 +4848,14 @@ space_walk(struct gpu_space *space, uint64_t address, const char *what, uint64_t
 		return 1;
 	}
 	if ((table = table_with_phys(space, entry & PTE_ADDRESS)) == NULL) {
-		if (adreno_loud) {
+		if (adreno_loud && space_walk_loud) {
 			printf(" -> the L3 table 0x%llx is not one of this space's\n",
 			    (unsigned long long)(entry & PTE_ADDRESS));
 		}
 		return 0;
 	}
 	entry = table_entry(table, l3);
-	if (adreno_loud) {
+	if (adreno_loud && space_walk_loud) {
 		entry_say(" L3", l3, entry);
 	}
 	if ((entry & 1) == 0 || (entry & 3) != 3) {
@@ -4905,6 +4907,38 @@ cp_pages_check(struct gpu_space *space, uint64_t base, uint64_t bytes, const cha
 		}
 	}
 	return first_missing;
+}
+
+/*
+ * Is every 4 KiB page of [address, address + size) translated in `space`? `missing` (when not NULL) is the first
+ * address that is not. For a buffer's whole length, from HakiosGPU before a submission: a BO whose page is not in the
+ * client's tables is one the GPU cannot read, whatever the command stream says.
+ */
+bool
+hakios_gpu_space_covers(void *opaque, uint64_t address, uint64_t size, uint64_t *missing)
+{
+	struct gpu_space *space = opaque != NULL ? opaque : &core_space;
+	uint64_t out, first = address & ~(uint64_t)4095, end = (address + size + 4095) & ~(uint64_t)4095;
+	bool covers = true, was_loud = space_walk_loud;
+
+	if (missing != NULL) {
+		*missing = 0;
+	}
+	if (size == 0 || end < first) {
+		return true;
+	}
+	space_walk_loud = false;                /* (a buffer is thousands of pages: one answer, not every level) */
+	for (uint64_t at = first; at < end; at += 4096) {
+		if (space_walk(space, at, "a buffer's page", &out) == 0) {
+			if (missing != NULL) {
+				*missing = at;
+			}
+			covers = false;
+			break;
+		}
+	}
+	space_walk_loud = was_loud;
+	return covers;
 }
 
 /* The ring, the SQE microcode and the scratch page in `space`: map any page the walk finds missing (from the block). */
@@ -5278,7 +5312,7 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	 * words the core had not read (the wrap, suspect (c)).
 	 */
 	updates = gTableUpdate && gpu_spaces_on() && (gpu_space_now != NULL || switch_to != NULL);
-	wanted = 20 + (updates ? 11 : 0) + 4 * count + (switch_to != NULL ? RING_SWITCH_WORDS : 0);
+	wanted = 22 + (updates ? 11 : 0) + 4 * count + (switch_to != NULL ? RING_SWITCH_WORDS : 0);
 	for (int i = 0; i < 20000; i++) {
 		room = (cp_rptr() + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
@@ -5386,9 +5420,9 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	/*
 	 * (the reference's submit is exactly this: ring_time, INVALIDATE_DEPTH,
 	 * INVALIDATE_COLOR, the IBs, WFI, ring_time, CP_SCRATCH_REG2, CACHE_FLUSH.
-	 * The CACHE_INVALIDATE that a page-table switch needs stays inside the
-	 * gpu_table_update=1 block above; with one shared space there is nothing
-	 * for the UCHE to drop and the reference does not emit it.)
+	 * The CACHE_INVALIDATE before a table switch stays inside the
+	 * gpu_table_update=1 block above; the one after the IBs below is new
+	 * (2026-11-29: a BO the UCHE kept, when a client IB parks with no fault).)
 	 */
 	for (uint32_t i = 0; i < count; i++) {
 		if (i == 0) {
@@ -5403,6 +5437,14 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	if (gpu_exact) {
 		ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
 	}
+	/*
+	 * The engine's caches again, now that the IBs have run: the same CACHE_INVALIDATE as the one a table update
+	 * emits before them, and for the same reason (a shader, a descriptor or a state block the UCHE kept from an
+	 * earlier submission or from this processor's own writes). Cheap, and it sits between the work and its fence so
+	 * the flush is part of what the fence means.
+	 */
+	ring_command(CP_EVENT_WRITE, 1);
+	ring(EVENT_CACHE_INVALIDATE);
 	/*
 	 * The reference's submit ends here with the same two packets ours had dropped while the CP was
 	 * suspected of refusing them (2026-11-28): CP_REG_TO_MEM marks the end of the timed work, and

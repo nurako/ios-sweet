@@ -835,3 +835,28 @@ The probe's 2D draws work every boot, so this is the client IB only.
 
 Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
 gpu_rptr_shadow=1`, run `gl_test`, then a second `gl_test` for the "one that completed" side of the diff.
+
+## 25. 2026-11-29: every client BO cleaned and checked before the ring; invalidate after the IBs
+
+Measured: the reset-and-retry build parks again at the same IB (`rem 1288`), CP fault 0, CP int 0, status
+0xe51005, and every page the CP fetches is translated. So the park is state the submission brings.
+
+- `HakiosGPUUserClient::cleanForSubmit()`, called from `submit()` before `hakios_gpu_submit_in()` (so before
+  the ring): `hakios_gpu_to_memory(b->kernel, b->size)` for **every live buffer of this client** (not only the
+  `MSM_SUBMIT_CMD_BUF` ones: a shader/state BO mapped earlier is never in that list), then
+  `hakios_gpu_space_covers()` over the whole length (`hakios_gpu_space_covers()` in adreno.c, pages walked with
+  `space_walk`, silent per level). Loud summary:
+  `adreno: loud: submission N: cleaned K buffers (M MiB) and invalidated them before the ring; U with an
+  unmapped page, S IB(s) past a buffer's end`; a missing page prints the buffer and the page.
+- The first 4 KiB of each IB is scanned for `CP_INDIRECT_BUFFER`: a target not inside any of this client's
+  buffers, or one that runs past its buffer's end, prints `IB touches 0x… beyond buffer end 0x…` (the "short
+  buffer" case). The scan is bounded to the dwords inside the host buffer.
+- `CP_EVENT_WRITE CACHE_INVALIDATE` after the IBs and before the fence packet (reservation 20->22 words, 31->33
+  with the table update); the pre-IB one inside `gpu_table_update=1` stays.
+- `gpu_wc=0`: GEM buffers are not `kIOMapWriteCombineCache` (the reference's `native_adreno_wc_enabled=0`);
+  default 1 = today's write-combined. Printed once: `client buffers are write-combined (gpu_wc=1, gpu_cached=0)`
+  / `cacheable`.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1 gpu_wc=0`. The answer to "is a BO short or stale" is `0 with an unmapped page, 0 IB(s) past a
+buffer's end` with the MiB cleaned; anything else names the buffer/page or the IB offset.
