@@ -175,7 +175,7 @@ index 0000000..571cc0f
 +	"usr/local/bin/",
 +	"usr/local/lib/",
 +	"var/local/bin/",
-+	"var/local/lib/",
++	"usr/local/lib/",
 +	"System/Library/LaunchDaemons/",
 +	"System/Library/xpc/launchd.plist",
 +	NULL
