@@ -114,6 +114,33 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: every client BO cleaned and checked before the ring; an invalidate after the IBs
+
+The reset-and-retry build measured on the phone: `the retry parked too (fence 2, word 0, IB1 0x20468000 rem 1288)`,
+`CP fault 0`, `CP int 0`, `status 0xe51005`, and every page the CP fetches translated. A reset does not clear it, so
+it is state the submission brings, not the CP's tables.
+
+1. **Pre-submit pass over every live buffer of the client**, in `HakiosGPUUserClient::cleanForSubmit()` (called from
+   `submit()` before `hakios_gpu_submit_in`, i.e. before the ring): `hakios_gpu_to_memory(b->kernel, b->size)` (dc
+   civac + barrier) for each buffer, not only the ones this submission names (a shader/state/descriptor BO mapped
+   earlier is never in `MSM_SUBMIT_CMD_BUF`), and `hakios_gpu_space_covers()` over each buffer's pages. Loud:
+   `adreno: loud: submission N: cleaned K buffers (M MiB) and invalidated them before the ring; U with an unmapped
+   page, S IB(s) past a buffer's end`. A buffer with a page missing prints the buffer and the page.
+2. **`CP_EVENT_WRITE CACHE_INVALIDATE` after the IBs** and before the completion fence packet (ring reservation goes
+   from 20 to 22 words without the table update, 31 to 33 with it); the pre-IB one inside the table-update block stays.
+3. **Read of each IB's first 4 KiB for `CP_INDIRECT_BUFFER`**: a target that is not inside any of this client's
+   buffers, or that runs past its end (`IB touches 0x… beyond buffer end 0x…`), is printed; the scan is bounded to the
+   dwords actually inside the host buffer, so a short IB can never be read past its memory.
+4. **`gpu_wc=0`**: client GEM buffers are allocated without `kIOMapWriteCombineCache` (the reference's
+   `native_adreno_wc_enabled=0`); default 1 keeps today's write-combined allocation. The mode is printed once:
+   `client buffers are write-combined (gpu_wc=1, gpu_cached=0)` or `cacheable`.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1 gpu_wc=0`, then `gl_test`. Look for `client buffers are cacheable (gpu_wc=0, ...)`, the
+`submission N: cleaned K buffers (M MiB) ...` line with `0 with an unmapped page, 0 IB(s) past a buffer's end` (the
+answer to "is a BO short or stale"), then the STALL and retry verdict. If it still parks with everything mapped and
+cleaned, the IB bytes and the engine state (not the BOs) are what is left.
+
 ## 2026-11-29 (gpu2) - GPU: one reset-and-retry of a parked client IB, and the first byte-level IB diff
 
 Measured: the client submission parses and the CP starts it (`RPTR 144, WPTR 158`, then `IB1 0x20488000 dwords 1736
