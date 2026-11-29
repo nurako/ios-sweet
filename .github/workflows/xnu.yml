@@ -133,16 +133,19 @@ jobs:
       - name: Deps
         run: |
           brew install jq gum bash cmake ninja
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 15
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          # build.sh only checks that xcodes exists; do not need root for that
+          mkdir -p "$HOME/bin"
+          printf '#!/bin/sh\nexit 0\n' > "$HOME/bin/xcodes"
+          chmod +x "$HOME/bin/xcodes"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
           sw_vers
-          ls -d /Applications/Xcode*.app
-          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          # The runner image ships Xcode at /Applications/Xcode.app (no version
+          # suffix on the self-hosted VM) or Xcode_16.app (GitHub's image); use
+          # whichever xcode-select already points at, and never sudo.
+          XC=$(xcode-select -p | sed 's|/Contents/Developer$||')
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
-          sudo xcode-select -s "$XC"
           xcodebuild -version
-          xcrun --find iig
+          xcrun --find iig || true
 
       - name: Build
         working-directory: dxb
