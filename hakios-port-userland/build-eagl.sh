@@ -69,7 +69,8 @@ python3 userland/mkeagl.py userland/eagl_slots.txt out/gl.xml out/exported-gl.tx
 # installs it (tools/install-userland.sh) and what the run command puts on DYLD_LIBRARY_PATH.
 mesa_id=$(otool -D out/libOSMesa.8.dylib | sed -n '2p' | tr -d '[:space:]')
 if [ -n "$mesa_id" ] && [ "$mesa_id" != "$LIBDIR/libOSMesa.8.dylib" ]; then
-	install_name_tool -change "$mesa_id" "$LIBDIR/libOSMesa.8.dylib" out/libhakios.gl.dylib out/eagl_test
+	install_name_tool -change "$mesa_id" "$LIBDIR/libOSMesa.8.dylib" out/libhakios.gl.dylib
+	install_name_tool -change "$mesa_id" "$LIBDIR/libOSMesa.8.dylib" out/eagl_test
 fi
 
 if command -v ldid >/dev/null 2>&1; then
