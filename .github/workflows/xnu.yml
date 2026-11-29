@@ -70,6 +70,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Restore KDK cache
+        # A self-hosted runner keeps its filesystem between jobs: uploading a
+        # multi-gigabyte KDK to the Actions cache only slows it down.
+        if: ${{ inputs.runner != 'self-hosted' }}
         id: kdk-cache
         uses: actions/cache@v4
         with:
@@ -85,6 +88,7 @@ jobs:
           ls -d /Library/Developer/KDKs/*
 
       - name: Restore dxb build cache
+        if: ${{ inputs.runner != 'self-hosted' }}
         id: dxb-cache
         uses: actions/cache@v4
         with:
@@ -175,7 +179,7 @@ jobs:
           echo "all ios-sweet patches applied"
 
       - name: Stash KDK for the cache
-        if: always() && !cancelled()
+        if: always() && !cancelled() && inputs.runner != 'self-hosted' 
         run: |
           if [ -d /Library/Developer/KDKs ]; then
             mkdir -p .cache-kdk
