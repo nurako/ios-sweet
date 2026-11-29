@@ -1,4 +1,28 @@
 
+## 2026-11-28 (night) - GPU: the first submission of a boot draws; later submissions stall
+
+- Measured truth: per-client SMMU space plus a correctly encoded `CP_SMMU_TABLE_UPDATE`
+  (`gpu_spaces=1 gpu_table_update=1`; `5f/1/0`, `53/4/<ttbr_lo>/<ttbr_hi|asid<<16>/0/0`,
+  `EVENT/1/49`, `5f/1/1`) makes the **first** client submission of a boot complete: `gl_test`
+  draws 1080x2400 in 124 ms, reads back in 73 ms, 673920/2592000 pixels (26%, matches the
+  geometry), and `kHakiosShow` shows it for 6 s. Two boots, same kernel build.
+- Every later submission in that boot stalls: the second `gl_test` takes ~2.1 s draw and ~2.1 s
+  readback (both at the wait cap), the fence word never lands and the readback is zeros. One
+  correct frame per boot, not sustained rendering.
+- Failure modes: shared space -> `CP int 0x1` at 256 dwords; per-client space without the table
+  update -> `CP int 0` then a `HLSQ/SP` wedge at ~448 dwords (`RBBM_STATUS 0xe51005`), white
+  corner and ~15-19k pixels.
+- Boot args for the working runs: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1
+  gpu_recover=1 gpu_spaces=1 gpu_table_update=1`. `804901a` reverted baked defaults for the last
+  two because that build drew a partial frame; the arrangement stays boot arguments, not defaults,
+  until the second-submission bug is fixed.
+- `boot_b` now holds OrangeFox recovery (192 MiB; the boot partition is 192 MiB and there is no
+  separate recovery partition), so power-on lands in recovery with adb and iOS boots with
+  `fastboot boot`; `boot_b` persistence conflicts with recovery but was verified earlier. Chain:
+  `power-on -> OrangeFox adb -> adb reboot fastboot -> fastbootd -> fastboot reboot bootloader`.
+- CDC-ACM still enumerates as `Xiaomi` / `Mi 11X` on `fastboot boot` boots.
+
+
 ## 2026-11-26 - GPU and USB both working (branch hakios-all)
 
 The hakios-alioth Adreno 650 driver, ported into our XNU (patch 0200, boot arg
@@ -112,6 +136,71 @@ rather than Busy, so a stalled wait cannot trap a thread.
 Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
+## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: hand the CP back to the shared tables before a client's are recycled
+
+Measured state: with `gpu_spaces=1 gpu_table_update=1` the **first** client
+submission of a boot draws (gl_test 1080x2400, 124 ms, 26% pixels, on the
+panel); the second and third `gl_test` in the same boot wait out the 2 s cap and
+the fence word never lands. Every later submission differs from the working ones
+in one way: the previous client's space was **freed**, its tables zeroed and put
+on the spare list, and the next client's space was made from those pages.
+
+The command processor translates its indirect buffers through the table
+`CP_SMMU_TABLE_UPDATE` last gave it, and a processor write to the SMMU
+context's TTBR0 (`space_load()`) does not move that copy. So after the first
+client exits, the CP still named a pagetable that `space_free()` had zeroed and
+recycled -- possibly as a different level of the next space. Fix: before those
+tables are cleared, `ring_core_space_return()` puts the same table-update packet
+for `core_space` in the ring (the ring is mapped in the old tables, and they are
+still whole while the CP reads it), followed by a fence packet, and waits for
+the core to take it (500 ms). If it does not, the tables are kept instead of
+zeroed under the CP. The handoff takes 17 ring words and one fence number.
+
+Instrumentation for submission 2 (all under `adreno_loud=1`):
+- every submit: `submission N begins` with `ring_at/ring_sent`, free/wanted
+  words, `RPTR/WPTR`, the fence word, space/context/root and the SMMU TTBR0;
+- the **full preamble dwords** (`submission N preamble: ring A..B:` every word),
+  the table-update dwords and the fence packet `46/4/ev/addr/0/fence`;
+- the 1 ms line now has WPTR and TTBR0; the 20x1 ms probe has IB1/rem/ROQ;
+- after every wait (done or not) `hakios_gpu_state()` prints the word, RPTR/WPTR,
+  ring_at/sent, IB1/dwords/rem/ROQ, RBBM/CP int/fault/protect, space and TTBR0;
+- a >=1 s timeout prints the full `hakios_gpu_report()` **on every wait** under
+  loud (it used to print once per boot), and the hang dump now names *this*
+  submission's first non-empty IB by address and says whether it is the CP's
+  `CP_IB1_BASE`.
+
+Also fixed the ring reservation: a submission writes 31 words with the table
+update (20 without), not the 26 the room check assumed, so near the ring's end
+the last five words could be written past `CP_RB_RPTR` into unread words.
+
+0200 regenerated against the `hakios-integrate` build tree (run 46155313102,
+decf04a); `check-patch-sources` 9 match; `sweet_gpu.c` has no hunk. Not booted
+from this branch.
+
+
+
+The native-Metal reference (now `oosexgang/hakios-xnu-kernel`,
+`components/metal`; old repo `oosexgang/hakios-metal`) speaks the same
+HakiosGPU/msm ABI. Its kernel submit (`drivers/board/adreno.c:3676-3732`) is:
+`ring_time(fence,0)`, `CP_EVENT_WRITE INVALIDATE_DEPTH`, `... INVALIDATE_COLOR`,
+one `CP_INDIRECT_BUFFER` per command buffer, optional `CP_WAIT_FOR_IDLE`,
+`ring_time(fence,1)`, `CP_SCRATCH_REG2 = fence`, and a 4-word `CACHE_FLUSH`
+event; **no** SMMU table update, no protected mode, no CP_PROTECT. Its wait
+(`drivers/iokit/BoardGPU.cpp:276-309`) polls the fence word, and a >=1 s timeout
+calls `hakios_gpu_report("no answer")` then `hakios_gpu_recover()`; the report
+names the command by `CP_IB1_BASE`/`CP_IB1_REM_SIZE` (`adreno.c:3745-3752`).
+The draw's batch start (CP_SET_MODE, the three invalidates, HLSQ_INVALIDATE_CMD,
+WFI, static registers, CP_SET_DRAW_STATE disable-all) is in the IB, not the ring.
+
+Changes this round: default `gpu_spaces=0` (the reference's one space), and
+`gpu_spaces=1` is refused with a line unless `gpu_table_update=1` or the
+`gpu_ring_switch` window is open (our CP table-update encoding is still
+unproven). Removed the pre-IB `CACHE_INVALIDATE` that is not in the reference;
+it stays inside the `gpu_table_update=1` switch. The timeout/recover path now
+prints `CP_IB1` dwords/ROQ and decodes the packet at `IB dword N`, eight dwords
+either side. 0200 regenerated; `check-patch-sources` 9 match; xnu-cc 0/2.
+
 ## 2026-11-28 (gpu2): systematic diff against the working alioth reference
 
 Fetched the real driver for this phone (xiongnemo/hakios-alioth, branch
@@ -125,6 +214,14 @@ the handover); next boot `gpu=1 gpu_irq=1 adreno_loud=1`, then add
 `gpu_sleep_test=1`. Also corrected in the notes: the working alioth build uses
 per-client spaces by default (`gpu_spaces=1`), not the shared space.
 Details: `hakios-port-ref/DIFF-SUBMIT.md`.
+
+## 2026-11-28 (gpu2): TLBI before ring; shared default
+
+Mappings committed page tables but only unmaps did TLBIASID, so the SMMU could
+hold stale/not-present entries at a new BO's IOVA. Added
+hakios_gpu_tlb_invalidate() (TLBIASID + TLBSYNC + poll + dsb) before ring_send,
+with a loud line. gpu_spaces defaults 0 (shared); table update fixed to
+CONTEXTBANK(0) dwords and opt-in gpu_table_update=1.
 
 ## 2026-11-28 (gpu2): table update opt-in; UCHE invalidate before IB
 
