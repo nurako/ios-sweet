@@ -3825,7 +3825,7 @@ static uint64_t gpu_ticks;              /* how long the core has worked on the s
 static volatile uint64_t gpu_busy_total; /* ... the same, never set back: the governor's (gpu_gov_thread) */
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
-static TUNABLE(uint32_t, gTableUpdate, "gpu_table_update", 0);
+static TUNABLE(uint32_t, gTableUpdate, "gpu_table_update", 1);
 static TUNABLE(uint32_t, gSpaceReturn, "gpu_space_return", 0);
 static void *cp_table_space;            /* (the space whose tables the CP was last given; Linux re-sends only on a change) */   /* (hand the CP back before a space is freed; regression on the first submit) */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
@@ -4206,10 +4206,12 @@ gpu_spaces_on(void)
 		 * The reference (hakios-metal, drivers/board/adreno.c:3676 hakios_gpu_submit)
 		 * has one SMMU space for every client and no CP_SMMU_TABLE_UPDATE in the
 		 * ring; its draws complete there. A per-client space needs that packet
-		 * (Linux a6xx_set_pagetable) and ours is still unproven on this phone, so
-		 * gpu_spaces=1 alone is refused rather than wedging the front end again.
+		 * (Linux a6xx_set_pagetable) and that pair is now what draws here: with
+		 * CP_RB_CNTL.NO_UPDATE cleared, four client runs in one boot each drew the
+		 * triangle. So a client's own space is the default; gpu_spaces=0 is the
+		 * shared-space experiment.
 		 */
-		uint32_t value = 0;
+		uint32_t value = 1;
 
 		PE_parse_boot_argn("gpu_spaces", &value, sizeof(value));
 		gpu_spaces = value != 0;
