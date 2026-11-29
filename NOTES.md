@@ -114,6 +114,35 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: one reset-and-retry of a parked client IB, and the first byte-level IB diff
+
+Measured: the client submission parses and the CP starts it (`RPTR 144, WPTR 158`, then `IB1 0x20488000 dwords 1736
+rem 904`, `status 0xe51005`, `CP fault 0`, `CP int 0`); the pipeline parks with no fault. The probe's own 2D draws
+work every boot, so the difference is not the ring or the CP's tables.
+
+1. **Reset and retry, once per submission.** `hakios_gpu_recover()`'s reset was split into `gpu_core_restart(release,
+   ...)`: the same KGSL-order GMU/core/GX reset and wake, but a retry passes `release=false`, so the fence word is not
+   moved (a recovery moves it, which would make the client's wait "succeed" with zeros) and the space is not blamed.
+   `gpu_park_retry()`, called from `hakios_gpu_stall()`, retries only when: the core is running, the word has not
+   advanced, `CP_HW_FAULT == 0 && CP_INTERRUPT_STATUS == 0`, the IB record is this submission's (`cp_ib_fence`), and
+   this fence has not been retried before. It resubmits the same command buffers with a new fence and waits up to 1 s:
+   `adreno: gpu: the first submission parked with no fault; reset and retry`, then `... the retry drew (fence N, ...)`
+   or `... the retry parked too (fence N, word ..., IB1 ... rem ...)`. A submission that faulted prints `... stalled
+   with a fault (CP fault ..., CP int ...): not retried`.
+2. **IB byte comparison.** `iokit/Kernel/hakios.gpu.cpp` keeps the first 4 KiB of the last four client IBs with the
+   fence each was submitted as (`gIbHistory`). On a stall (`hakios_gpu_ib_compare()`, loud) it prints the parked IB's
+   first 32 dwords, then the first differing byte against the newest IB whose fence completed:
+   `first difference at +0x40 (dword 16): parked 00 00 00 00 | completed 41 00 00 00; that dword is CP_... (packet at
+   dword 15, 4 words)`. Identical bytes print `the IB is IDENTICAL to the one that completed (submission N, B bytes
+   compared): the command content is not the difference -- engine state is`. With no completed client IB it says so.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1` (drop `gpu_rptr_shadow` if step 20 regressed on that boot), then `gl_test`. Look for the STALL
+line, `CP fetch pages: ... every page ... translated`, the IB `first 32 dwords` and the diff/identical line, then
+`the first submission parked with no fault; reset and retry` and `the retry drew` (a frame may then land on the
+client's next wait) or `the retry parked too` (engine state, not the IB: the next thing to compare is the register
+state at the park).
+
 ## 2026-11-29 (gpu2) - GPU: the CP's translation state, the writeback address, and the fence page
 
 The probe's step-20 fault with `CP_RB_CNTL.NO_UPDATE` (bit 27) cleared -- `THE SMMU REFUSED the 3D core: status

@@ -84,6 +84,7 @@ uint32_t hakios_gpu_roq_ib1(void);
 uint64_t hakios_gpu_ib_base(void);
 void hakios_gpu_state(const char * why, uint32_t fence);
 void hakios_gpu_stall(uint32_t fence);
+void hakios_gpu_ib_compare(uint32_t fence);      /* the parked IB's bytes against the last one that completed */
 void hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr);
 void hakios_gpu_ib_dump(const char *why);       /* defined below, called from bsd/dev/hakios.adreno.c */
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -225,6 +226,24 @@ static uint32_t gPanelShows;                    /* 0x7f SHOWs: only the first tw
 static const uint8_t * gLastIb;                  /* the last submission's first non-empty IB, for the hang dump */
 static uint32_t gLastIbWords;
 static uint64_t gLastIbAddress;                 /* ... and its GPU address, against the CP's CP_IB1_BASE */
+
+/*
+ * The first 4 KiB of the last four client IBs, with the submission each was given to. A parked IB is then compared byte
+ * for byte with the last one whose fence completed: identical bytes move the blame from the command content to engine
+ * state; a difference names the dword and the packet it is in. (A client IB is all the kernel sees of a draw; the driver
+ * has never compared a good one with a parked one.)
+ */
+#define IB_HISTORY              4
+#define IB_KEEP                 4096
+struct ib_history_entry {
+	uint64_t address;                       /* the IB's GPU address */
+	uint32_t words;                         /* its length */
+	uint32_t fence;                         /* the submission it was given to (0: not taken) */
+	uint32_t bytes;                         /* how many bytes of it were copied */
+	uint8_t copy[IB_KEEP];
+};
+static struct ib_history_entry gIbHistory[IB_HISTORY];
+static uint32_t gIbNext;                        /* where the next IB is recorded */
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 
 /* The command processor's opcodes that a hung draw is likely to stop on (adreno_pm4.xml). */
@@ -322,6 +341,114 @@ hakios_gpu_ib_dump(const char *why)
 			IOLog("HakiosGPU: loud:   the packet at IB dword %u is %s (opcode 0x%x, %u words, 0x%08x)\n", hdrAt,
 			    cpOpcodeName((hdr >> 16) & 0x7f), (hdr >> 16) & 0x7f, hdr & 0x3fff, hdr);
 		}
+	}
+}
+
+/*
+ * The packet that contains dword `at` of an IB (its first dword, its length, and the opcode name where it starts).
+ * PM4 in an IB: a type-7 header carries (opcode << 16) | size; a type-4 header carries (register << 8) | count.
+ */
+static void
+ibPacketAt(const uint32_t *ib, uint32_t dwords, uint32_t at, uint32_t *start, uint32_t *len, const char **name)
+{
+	uint32_t pc = 0;
+
+	*start = at;
+	*len = 1;
+	*name = "?";
+	while (pc < dwords) {
+		uint32_t hdr = ib[pc], size;
+
+		if ((hdr >> 28) == 7) {
+			size = (hdr & 0x3fff) + 1;
+		} else if ((hdr >> 28) == 4) {
+			size = (hdr & 0x7f) + 1;
+		} else {
+			break;                  /* (not a packet header: the caller names the bare dword) */
+		}
+		if (at < pc + size) {
+			*start = pc;
+			*len = size;
+			*name = (hdr >> 28) == 7 ? cpOpcodeName((hdr >> 16) & 0x7f) : "a type-4 register write";
+			return;
+		}
+		pc += size;
+	}
+}
+
+/*
+ * The parked IB against the last one that completed (loud): the parked IB's first 32 dwords, then the first byte that
+ * differs, the dword it is in and the packet there -- or the statement that the bytes are identical, which moves the
+ * blame from the command content to engine state. Called from hakios_gpu_stall(), under gGPULock.
+ */
+void
+hakios_gpu_ib_compare(uint32_t fence)
+{
+	int parked = -1, good = -1;
+
+	if (!gGPULoud) {
+		return;
+	}
+	for (uint32_t k = 0; k < IB_HISTORY; k++) {
+		uint32_t i = (gIbNext + IB_HISTORY - 1 - k) % IB_HISTORY;
+
+		if (gIbHistory[i].fence == 0) {
+			continue;
+		}
+		if (parked < 0 && gIbHistory[i].fence == fence) {
+			parked = (int)i;
+		}
+		if (good < 0 && hakios_gpu_done(gIbHistory[i].fence)) {
+			good = (int)i;
+		}
+	}
+	if (parked < 0) {
+		IOLog("HakiosGPU: loud: no client IB kept for submission %u (the last kept is %u)\n", fence,
+		    gIbHistory[(gIbNext + IB_HISTORY - 1) % IB_HISTORY].fence);
+		return;
+	}
+	{
+		uint32_t dwords = MIN(gIbHistory[parked].words, 32u);
+
+		IOLog("HakiosGPU: loud: submission %u: IB at 0x%llx, %u words; first %u dwords:", fence,
+		    (unsigned long long)gIbHistory[parked].address, gIbHistory[parked].words, dwords);
+		for (uint32_t k = 0; k < dwords; k++) {
+			IOLog(" %02x%02x%02x%02x", gIbHistory[parked].copy[4 * k + 3], gIbHistory[parked].copy[4 * k + 2],
+			    gIbHistory[parked].copy[4 * k + 1], gIbHistory[parked].copy[4 * k]);
+		}
+		IOLog("%s\n", dwords < gIbHistory[parked].words ? " ..." : "");
+	}
+	if (good < 0) {
+		IOLog("HakiosGPU: loud: submission %u: no client IB has completed yet, so there is none to compare it with\n", fence);
+		return;
+	}
+	if (good == parked) {
+		IOLog("HakiosGPU: loud: submission %u: the last IB that completed is this one: nothing to compare\n", fence);
+		return;
+	}
+	{
+		uint32_t bytes = MIN(gIbHistory[parked].bytes, gIbHistory[good].bytes), k, dword;
+		const uint32_t *ib = (const uint32_t *)gIbHistory[parked].copy;
+		uint32_t dwords = gIbHistory[parked].bytes / 4, start, len;
+		const char *name;
+
+		for (k = 0; k < bytes && gIbHistory[parked].copy[k] == gIbHistory[good].copy[k]; k++) {
+		}
+		if (k == bytes) {
+			IOLog("HakiosGPU: loud: submission %u: the IB is IDENTICAL to the one that completed (submission %u, "
+			    "%u bytes compared): the command content is not the difference -- engine state is\n", fence,
+			    gIbHistory[good].fence, bytes);
+			return;
+		}
+		dword = k / 4;
+		ibPacketAt(ib, dwords, dword, &start, &len, &name);
+		IOLog("HakiosGPU: loud: submission %u: first difference at +0x%x (dword %u): parked %02x %02x %02x %02x | "
+		    "completed %02x %02x %02x %02x; that dword is %s%s (packet at dword %u, %u words)\n", fence, k, dword,
+		    gIbHistory[parked].copy[4 * dword], gIbHistory[parked].copy[4 * dword + 1],
+		    gIbHistory[parked].copy[4 * dword + 2], gIbHistory[parked].copy[4 * dword + 3],
+		    gIbHistory[good].copy[4 * dword], gIbHistory[good].copy[4 * dword + 1],
+		    gIbHistory[good].copy[4 * dword + 2], gIbHistory[good].copy[4 * dword + 3],
+		    dword == start ? "" : "inside the packet ", name, start, len);
 	}
 }
 
@@ -1675,7 +1802,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	struct msm_gem_submit_bo * bos = NULL;
 	struct msm_gem_submit_cmd * cmds = NULL;
 	uint64_t addresses[GPU_SUBMIT_CMDS];
-	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+	uint32_t words[GPU_SUBMIT_CMDS], count = 0, histFirst = 0, histAdded = 0;
 	uint64_t began, nanos, again, pushed = 0;
 	IOReturn ret = kIOReturnBadArgument;
 
@@ -1842,6 +1969,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	gLastIb = NULL;
 	gLastIbWords = 0;
 	gLastIbAddress = 0;
+	histFirst = gIbNext;
+	histAdded = 0;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
 
@@ -1865,6 +1994,19 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			gLastIb = b->kernel + cmds[i].submit_offset;
 			gLastIbWords = cmds[i].size / 4;
 			gLastIbAddress = b->address + cmds[i].submit_offset;
+		}
+		/* (the bytes, for the stall's comparison with the last IB that completed) */
+		if (b->kernel != NULL && cmds[i].size != 0) {
+			uint32_t keep = MIN((uint32_t) cmds[i].size, (uint32_t) IB_KEEP);
+			struct ib_history_entry * h = &gIbHistory[gIbNext];
+
+			h->address = b->address + cmds[i].submit_offset;
+			h->words = cmds[i].size / 4;
+			h->fence = 0;
+			h->bytes = keep;
+			memcpy(h->copy, b->kernel + cmds[i].submit_offset, keep);
+			gIbNext = (gIbNext + 1) % IB_HISTORY;
+			histAdded++;
 		}
 	}
 	GPU_LOUD("HakiosGPU: loud: submit: client fence field %u, %u command buffers at", request->fence, count);
@@ -1917,6 +2059,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 	}
 	request->fence = hakios_gpu_submit_in(fSpace, addresses, words, count);
+	for (uint32_t k = 0; k < histAdded; k++) {
+		gIbHistory[(histFirst + k) % IB_HISTORY].fence = request->fence;
+	}
 	if (request->fence != 0) {
 		fLastFence = request->fence;
 	}

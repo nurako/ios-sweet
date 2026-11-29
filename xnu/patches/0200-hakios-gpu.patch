@@ -1,9 +1,9 @@
 diff --git a/bsd/dev/hakios.adreno.c b/bsd/dev/hakios.adreno.c
 new file mode 100644
-index 0000000..f6c3268
+index 0000000..8e1a5e1
 --- /dev/null
 +++ b/bsd/dev/hakios.adreno.c
-@@ -0,0 +1,6196 @@
+@@ -0,0 +1,6295 @@
 +/*
 + * The GPU of the POCO X5 Pro (HK, Adreno 642L/Yupik) or Xiaomi Mi 10 (UMI,
 + * Adreno 650/Kona), woken step by step toward a picture that it fills and the panel shows.
@@ -4938,6 +4938,7 @@ index 0000000..f6c3268
 +#define CP_LAST_IBS             16
 +static uint64_t cp_ib_address[CP_LAST_IBS];
 +static uint32_t cp_ib_words[CP_LAST_IBS], cp_ib_count;
++static uint32_t cp_ib_fence;            /* (the submission those IBs are; gpu_park_retry() only retries this one) */
 +static bool cp_first_dump;
 +
 +/*
@@ -5329,6 +5330,7 @@ index 0000000..f6c3268
 +	in->last_fence = gpu_fence;
 +	fence_space[gpu_fence % FENCE_SPACES] = gpu_space_now;
 +	cp_ib_count = count < CP_LAST_IBS ? count : CP_LAST_IBS;
++	cp_ib_fence = gpu_fence;
 +	for (uint32_t i = 0; i < cp_ib_count; i++) {
 +		cp_ib_address[i] = addresses[i];
 +		cp_ib_words[i] = words[i];
@@ -5572,31 +5574,20 @@ index 0000000..f6c3268
 +	return hung;
 +}
 +
-+bool
-+hakios_gpu_recover(void)
++/*
++ * The reset: the GMU and the 3D core down and back, as KGSL's gmu_suspend for a GMU that is not asked (iOSPlus10
++ * 0287). Called by hakios_gpu_recover() (a hang found by the watch, gpu_recover=1) and by the one retry of a parked
++ * submission (gpu_park_retry()). `release` is what a recovery does and a retry must not: let every waiter go by moving
++ * the fence word to the last submission (a retry's own fence is the one the client then sees), and put the work down
++ * as lost (gpu_fence_failed()/space_faulted()). gpu_gov_mtx is taken here; the caller holds gGPULock.
++ */
++static bool
++gpu_core_restart(bool release, uint32_t failed_after, uint32_t failed_upto, struct gpu_space *blamed)
 +{
 +	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
-+	uint64_t began = mach_absolute_time(), minute, ns;
-+	uint32_t done;
-+	struct gpu_space *blamed;
++	uint64_t began = mach_absolute_time();
 +	bool ok;
 +
-+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
-+	if (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute) {
-+		if (gpu_recoveries < 1000) {
-+			printf("adreno: THE GPU HAS HUNG AGAIN: three times within a minute; it is not brought back any more\n");
-+			gpu_recoveries = 1000;
-+		}
-+		return false;
-+	}
-+	to_memory((vm_offset_t)word, 4);
-+	done = *word;
-+	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
-+	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
-+	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
-+	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
-+	    gpu_recoveries + 1);
-+	hakios_gpu_report("hung");
 +	lck_mtx_lock(&gpu_gov_mtx);
 +	gpu_irq_off(true);                      /* (11-19: the core is reset and loses its power; gpu_wake_core() takes it again) */
 +	step = 0;
@@ -5639,13 +5630,15 @@ index 0000000..f6c3268
 +		if (ring_switches != 0) {
 +			space_load(gpu_space_now != NULL ? gpu_space_now : &core_space);
 +		}
-+		gpu_failed_after = done;
-+		gpu_failed_upto = gpu_fence;
-+		gpu_failed_space = blamed;
-+		gpu_failed_any = true;
-+		*word = gpu_fence;              /* (every waiter let go: what it waited for will not come) */
-+		to_memory((vm_offset_t)word, 4);
-+		thread_wakeup((event_t)&gpu_irq_event);  /* (11-19: ... at once, not at their next look) */
++		if (release) {
++			gpu_failed_after = failed_after;
++			gpu_failed_upto = failed_upto;
++			gpu_failed_space = blamed;
++			gpu_failed_any = true;
++			*word = gpu_fence;      /* (every waiter let go: what it waited for will not come) */
++			to_memory((vm_offset_t)word, 4);
++			thread_wakeup((event_t)&gpu_irq_event);  /* (11-19: ... at once, not at their next look) */
++		}
 +		gpu_recoveries++;
 +		gpu_recovered_at[2] = gpu_recovered_at[1];
 +		gpu_recovered_at[1] = gpu_recovered_at[0];
@@ -5653,6 +5646,47 @@ index 0000000..f6c3268
 +		hang_still_since = 0;
 +	}
 +	lck_mtx_unlock(&gpu_gov_mtx);
++	return ok;
++}
++
++/* (the watch's three times within a minute: after that the GPU is left as it is) */
++static bool
++gpu_recover_allowed(void)
++{
++	uint64_t began = mach_absolute_time(), minute;
++
++	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
++	if (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute) {
++		if (gpu_recoveries < 1000) {
++			printf("adreno: THE GPU HAS HUNG AGAIN: three times within a minute; it is not brought back any more\n");
++			gpu_recoveries = 1000;
++		}
++		return false;
++	}
++	return true;
++}
++
++bool
++hakios_gpu_recover(void)
++{
++	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
++	uint64_t began = mach_absolute_time(), ns;
++	uint32_t done;
++	struct gpu_space *blamed;
++	bool ok;
++
++	if (!gpu_recover_allowed()) {
++		return false;
++	}
++	to_memory((vm_offset_t)word, 4);
++	done = *word;
++	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
++	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
++	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
++	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
++	    gpu_recoveries + 1);
++	hakios_gpu_report("hung");
++	ok = gpu_core_restart(true, done, gpu_fence, blamed);
 +	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 +	printf("adreno: %s after %llu ms; submissions %u to %u are lost\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
 +	    ns / NSEC_PER_MSEC, done + 1, gpu_fence);
@@ -5779,6 +5813,67 @@ index 0000000..f6c3268
 +}
 +
 +/*
++ * The one retry (task: reset and retry a parked client submission exactly once). A park with CP_HW_FAULT == 0 and
++ * CP_INTERRUPT_STATUS == 0 has no command the CP refused and no fault address: the whole pipeline is parked, which is
++ * the signature hakios-metal documents ("no fault register was set in any hang measured"). So reset the core the same
++ * way gpu_recover=1 does, without letting the waiters go (a recovery moves the fence word; that would make the client
++ * believe its frame is done with zeros) and without blaming the space, then submit the same command buffers again.
++ * The retry's fence is newer than the client's, so the client's buffers are done when the retry completes.
++ */
++static uint32_t gpu_retried_fence;              /* the submission a retry was already made for (0: none) */
++
++void hakios_gpu_ib_compare(uint32_t fence);     /* iokit/Kernel/hakios.gpu.cpp: the IB bytes against one that drew */
++
++static void
++gpu_park_retry(uint32_t fence)
++{
++	uint32_t fault, cpint, retry;
++
++	if (!gpu_kept || gpu_asleep || !core_runs || fence == 0 || fence == gpu_retried_fence) {
++		return;                                 /* (once per submission, and never without a running core) */
++	}
++	if (hakios_gpu_done(fence)) {
++		return;                                 /* (the word already advanced: nothing parked) */
++	}
++	if (cp_ib_fence != fence || cp_ib_count == 0) {
++		return;                                 /* (not the submission the IB record holds: do not guess) */
++	}
++	fault = rd(gpu.base + CP_HW_FAULT);
++	cpint = rd(gpu.base + CP_INTERRUPT_STATUS);
++	if (fault != 0 || cpint != 0) {
++		printf("adreno: gpu: submission %u stalled with a fault (CP fault %#x, CP int %#x): not retried\n", fence, fault,
++		    cpint);
++		return;
++	}
++	gpu_retried_fence = fence;
++	printf("adreno: gpu: the first submission parked with no fault; reset and retry\n");
++	if (!gpu_recover_allowed()) {
++		return;
++	}
++	if (!gpu_core_restart(false, 0, 0, NULL)) {
++		printf("adreno: gpu: ... the retry was not made: the GPU did not come back\n");
++		return;
++	}
++	/* (the same command buffers, the same space; a new fence number, so the client's old one is done when this is) */
++	retry = gpu_submit(NULL, cp_ib_address, cp_ib_words, cp_ib_count);
++	if (retry == 0) {
++		printf("adreno: gpu: ... the retry was not taken (the ring had no room)\n");
++		return;
++	}
++	for (uint32_t waited = 0; waited < 1000 && !hakios_gpu_done(retry); waited++) {
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	if (hakios_gpu_done(retry)) {
++		printf("adreno: gpu: ... the retry drew (fence %u, %u command buffer(s), %s)\n", retry, cp_ib_count,
++		    "the client's next wait finds its frame");
++	} else {
++		printf("adreno: gpu: ... the retry parked too (fence %u, word %u, IB1 %#llx rem %u): the command content is "
++		    "the same and the pipeline parks again\n", retry, hakios_gpu_fence_word(),
++		    (unsigned long long)hakios_gpu_ib_base(), rd(gpu.base + CP_IB1_REM_SIZE));
++	}
++}
++
++/*
 + * A submission that has not come back, reported once per fence and WITHOUT adreno_loud (the fault lines): the word, the
 + * CP's pointers, and then the translation state of every page the CP must have fetched. Called by gpuWait() when its
 + * patience runs out.
@@ -5806,6 +5901,10 @@ index 0000000..f6c3268
 +	    rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16, rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_INTERRUPT_STATUS),
 +	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_PROTECT_STATUS));
 +	cp_translation_dump("a stalled submission", cp_ib_address, cp_ib_words, cp_ib_count);
++	/* (file:line of the dwords: the parked IB against the last one that completed; loud) */
++	hakios_gpu_ib_compare(fence);
++	/* (the reset and one retry; its verdict always prints) */
++	gpu_park_retry(fence);
 +	if (space_faulted(&core_space)) {
 +		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
 +	}
@@ -7441,10 +7540,10 @@ index 0000000..35b00e6
 +#endif /* _IOKIT_MINIIOSURFACE_H */
 diff --git a/iokit/Kernel/hakios.gpu.cpp b/iokit/Kernel/hakios.gpu.cpp
 new file mode 100644
-index 0000000..8d33e05
+index 0000000..f508f09
 --- /dev/null
 +++ b/iokit/Kernel/hakios.gpu.cpp
-@@ -0,0 +1,2427 @@
+@@ -0,0 +1,2572 @@
 +/*
 + * HakiosGPU: the phone's Adreno for programs to draw with.
 + *
@@ -7531,6 +7630,7 @@ index 0000000..8d33e05
 +uint64_t hakios_gpu_ib_base(void);
 +void hakios_gpu_state(const char * why, uint32_t fence);
 +void hakios_gpu_stall(uint32_t fence);
++void hakios_gpu_ib_compare(uint32_t fence);      /* the parked IB's bytes against the last one that completed */
 +void hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr);
 +void hakios_gpu_ib_dump(const char *why);       /* defined below, called from bsd/dev/hakios.adreno.c */
 +void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -7672,6 +7772,24 @@ index 0000000..8d33e05
 +static const uint8_t * gLastIb;                  /* the last submission's first non-empty IB, for the hang dump */
 +static uint32_t gLastIbWords;
 +static uint64_t gLastIbAddress;                 /* ... and its GPU address, against the CP's CP_IB1_BASE */
++
++/*
++ * The first 4 KiB of the last four client IBs, with the submission each was given to. A parked IB is then compared byte
++ * for byte with the last one whose fence completed: identical bytes move the blame from the command content to engine
++ * state; a difference names the dword and the packet it is in. (A client IB is all the kernel sees of a draw; the driver
++ * has never compared a good one with a parked one.)
++ */
++#define IB_HISTORY              4
++#define IB_KEEP                 4096
++struct ib_history_entry {
++	uint64_t address;                       /* the IB's GPU address */
++	uint32_t words;                         /* its length */
++	uint32_t fence;                         /* the submission it was given to (0: not taken) */
++	uint32_t bytes;                         /* how many bytes of it were copied */
++	uint8_t copy[IB_KEEP];
++};
++static struct ib_history_entry gIbHistory[IB_HISTORY];
++static uint32_t gIbNext;                        /* where the next IB is recorded */
 +static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 +
 +/* The command processor's opcodes that a hung draw is likely to stop on (adreno_pm4.xml). */
@@ -7769,6 +7887,114 @@ index 0000000..8d33e05
 +			IOLog("HakiosGPU: loud:   the packet at IB dword %u is %s (opcode 0x%x, %u words, 0x%08x)\n", hdrAt,
 +			    cpOpcodeName((hdr >> 16) & 0x7f), (hdr >> 16) & 0x7f, hdr & 0x3fff, hdr);
 +		}
++	}
++}
++
++/*
++ * The packet that contains dword `at` of an IB (its first dword, its length, and the opcode name where it starts).
++ * PM4 in an IB: a type-7 header carries (opcode << 16) | size; a type-4 header carries (register << 8) | count.
++ */
++static void
++ibPacketAt(const uint32_t *ib, uint32_t dwords, uint32_t at, uint32_t *start, uint32_t *len, const char **name)
++{
++	uint32_t pc = 0;
++
++	*start = at;
++	*len = 1;
++	*name = "?";
++	while (pc < dwords) {
++		uint32_t hdr = ib[pc], size;
++
++		if ((hdr >> 28) == 7) {
++			size = (hdr & 0x3fff) + 1;
++		} else if ((hdr >> 28) == 4) {
++			size = (hdr & 0x7f) + 1;
++		} else {
++			break;                  /* (not a packet header: the caller names the bare dword) */
++		}
++		if (at < pc + size) {
++			*start = pc;
++			*len = size;
++			*name = (hdr >> 28) == 7 ? cpOpcodeName((hdr >> 16) & 0x7f) : "a type-4 register write";
++			return;
++		}
++		pc += size;
++	}
++}
++
++/*
++ * The parked IB against the last one that completed (loud): the parked IB's first 32 dwords, then the first byte that
++ * differs, the dword it is in and the packet there -- or the statement that the bytes are identical, which moves the
++ * blame from the command content to engine state. Called from hakios_gpu_stall(), under gGPULock.
++ */
++void
++hakios_gpu_ib_compare(uint32_t fence)
++{
++	int parked = -1, good = -1;
++
++	if (!gGPULoud) {
++		return;
++	}
++	for (uint32_t k = 0; k < IB_HISTORY; k++) {
++		uint32_t i = (gIbNext + IB_HISTORY - 1 - k) % IB_HISTORY;
++
++		if (gIbHistory[i].fence == 0) {
++			continue;
++		}
++		if (parked < 0 && gIbHistory[i].fence == fence) {
++			parked = (int)i;
++		}
++		if (good < 0 && hakios_gpu_done(gIbHistory[i].fence)) {
++			good = (int)i;
++		}
++	}
++	if (parked < 0) {
++		IOLog("HakiosGPU: loud: no client IB kept for submission %u (the last kept is %u)\n", fence,
++		    gIbHistory[(gIbNext + IB_HISTORY - 1) % IB_HISTORY].fence);
++		return;
++	}
++	{
++		uint32_t dwords = MIN(gIbHistory[parked].words, 32u);
++
++		IOLog("HakiosGPU: loud: submission %u: IB at 0x%llx, %u words; first %u dwords:", fence,
++		    (unsigned long long)gIbHistory[parked].address, gIbHistory[parked].words, dwords);
++		for (uint32_t k = 0; k < dwords; k++) {
++			IOLog(" %02x%02x%02x%02x", gIbHistory[parked].copy[4 * k + 3], gIbHistory[parked].copy[4 * k + 2],
++			    gIbHistory[parked].copy[4 * k + 1], gIbHistory[parked].copy[4 * k]);
++		}
++		IOLog("%s\n", dwords < gIbHistory[parked].words ? " ..." : "");
++	}
++	if (good < 0) {
++		IOLog("HakiosGPU: loud: submission %u: no client IB has completed yet, so there is none to compare it with\n", fence);
++		return;
++	}
++	if (good == parked) {
++		IOLog("HakiosGPU: loud: submission %u: the last IB that completed is this one: nothing to compare\n", fence);
++		return;
++	}
++	{
++		uint32_t bytes = MIN(gIbHistory[parked].bytes, gIbHistory[good].bytes), k, dword;
++		const uint32_t *ib = (const uint32_t *)gIbHistory[parked].copy;
++		uint32_t dwords = gIbHistory[parked].bytes / 4, start, len;
++		const char *name;
++
++		for (k = 0; k < bytes && gIbHistory[parked].copy[k] == gIbHistory[good].copy[k]; k++) {
++		}
++		if (k == bytes) {
++			IOLog("HakiosGPU: loud: submission %u: the IB is IDENTICAL to the one that completed (submission %u, "
++			    "%u bytes compared): the command content is not the difference -- engine state is\n", fence,
++			    gIbHistory[good].fence, bytes);
++			return;
++		}
++		dword = k / 4;
++		ibPacketAt(ib, dwords, dword, &start, &len, &name);
++		IOLog("HakiosGPU: loud: submission %u: first difference at +0x%x (dword %u): parked %02x %02x %02x %02x | "
++		    "completed %02x %02x %02x %02x; that dword is %s%s (packet at dword %u, %u words)\n", fence, k, dword,
++		    gIbHistory[parked].copy[4 * dword], gIbHistory[parked].copy[4 * dword + 1],
++		    gIbHistory[parked].copy[4 * dword + 2], gIbHistory[parked].copy[4 * dword + 3],
++		    gIbHistory[good].copy[4 * dword], gIbHistory[good].copy[4 * dword + 1],
++		    gIbHistory[good].copy[4 * dword + 2], gIbHistory[good].copy[4 * dword + 3],
++		    dword == start ? "" : "inside the packet ", name, start, len);
 +	}
 +}
 +
@@ -9122,7 +9348,7 @@ index 0000000..8d33e05
 +	struct msm_gem_submit_bo * bos = NULL;
 +	struct msm_gem_submit_cmd * cmds = NULL;
 +	uint64_t addresses[GPU_SUBMIT_CMDS];
-+	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
++	uint32_t words[GPU_SUBMIT_CMDS], count = 0, histFirst = 0, histAdded = 0;
 +	uint64_t began, nanos, again, pushed = 0;
 +	IOReturn ret = kIOReturnBadArgument;
 +
@@ -9289,6 +9515,8 @@ index 0000000..8d33e05
 +	gLastIb = NULL;
 +	gLastIbWords = 0;
 +	gLastIbAddress = 0;
++	histFirst = gIbNext;
++	histAdded = 0;
 +	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 +		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
 +
@@ -9312,6 +9540,19 @@ index 0000000..8d33e05
 +			gLastIb = b->kernel + cmds[i].submit_offset;
 +			gLastIbWords = cmds[i].size / 4;
 +			gLastIbAddress = b->address + cmds[i].submit_offset;
++		}
++		/* (the bytes, for the stall's comparison with the last IB that completed) */
++		if (b->kernel != NULL && cmds[i].size != 0) {
++			uint32_t keep = MIN((uint32_t) cmds[i].size, (uint32_t) IB_KEEP);
++			struct ib_history_entry * h = &gIbHistory[gIbNext];
++
++			h->address = b->address + cmds[i].submit_offset;
++			h->words = cmds[i].size / 4;
++			h->fence = 0;
++			h->bytes = keep;
++			memcpy(h->copy, b->kernel + cmds[i].submit_offset, keep);
++			gIbNext = (gIbNext + 1) % IB_HISTORY;
++			histAdded++;
 +		}
 +	}
 +	GPU_LOUD("HakiosGPU: loud: submit: client fence field %u, %u command buffers at", request->fence, count);
@@ -9364,6 +9605,9 @@ index 0000000..8d33e05
 +		}
 +	}
 +	request->fence = hakios_gpu_submit_in(fSpace, addresses, words, count);
++	for (uint32_t k = 0; k < histAdded; k++) {
++		gIbHistory[(histFirst + k) % IB_HISTORY].fence = request->fence;
++	}
 +	if (request->fence != 0) {
 +		fLastFence = request->fence;
 +	}

@@ -4932,6 +4932,7 @@ cp_map_block(struct gpu_space *space, const struct gpu_block *block, uint64_t at
 #define CP_LAST_IBS             16
 static uint64_t cp_ib_address[CP_LAST_IBS];
 static uint32_t cp_ib_words[CP_LAST_IBS], cp_ib_count;
+static uint32_t cp_ib_fence;            /* (the submission those IBs are; gpu_park_retry() only retries this one) */
 static bool cp_first_dump;
 
 /*
@@ -5323,6 +5324,7 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	in->last_fence = gpu_fence;
 	fence_space[gpu_fence % FENCE_SPACES] = gpu_space_now;
 	cp_ib_count = count < CP_LAST_IBS ? count : CP_LAST_IBS;
+	cp_ib_fence = gpu_fence;
 	for (uint32_t i = 0; i < cp_ib_count; i++) {
 		cp_ib_address[i] = addresses[i];
 		cp_ib_words[i] = words[i];
@@ -5566,31 +5568,20 @@ hakios_gpu_hung(void)
 	return hung;
 }
 
-bool
-hakios_gpu_recover(void)
+/*
+ * The reset: the GMU and the 3D core down and back, as KGSL's gmu_suspend for a GMU that is not asked (iOSPlus10
+ * 0287). Called by hakios_gpu_recover() (a hang found by the watch, gpu_recover=1) and by the one retry of a parked
+ * submission (gpu_park_retry()). `release` is what a recovery does and a retry must not: let every waiter go by moving
+ * the fence word to the last submission (a retry's own fence is the one the client then sees), and put the work down
+ * as lost (gpu_fence_failed()/space_faulted()). gpu_gov_mtx is taken here; the caller holds gGPULock.
+ */
+static bool
+gpu_core_restart(bool release, uint32_t failed_after, uint32_t failed_upto, struct gpu_space *blamed)
 {
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
-	uint64_t began = mach_absolute_time(), minute, ns;
-	uint32_t done;
-	struct gpu_space *blamed;
+	uint64_t began = mach_absolute_time();
 	bool ok;
 
-	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
-	if (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute) {
-		if (gpu_recoveries < 1000) {
-			printf("adreno: THE GPU HAS HUNG AGAIN: three times within a minute; it is not brought back any more\n");
-			gpu_recoveries = 1000;
-		}
-		return false;
-	}
-	to_memory((vm_offset_t)word, 4);
-	done = *word;
-	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
-	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
-	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
-	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
-	    gpu_recoveries + 1);
-	hakios_gpu_report("hung");
 	lck_mtx_lock(&gpu_gov_mtx);
 	gpu_irq_off(true);                      /* (11-19: the core is reset and loses its power; gpu_wake_core() takes it again) */
 	step = 0;
@@ -5633,13 +5624,15 @@ hakios_gpu_recover(void)
 		if (ring_switches != 0) {
 			space_load(gpu_space_now != NULL ? gpu_space_now : &core_space);
 		}
-		gpu_failed_after = done;
-		gpu_failed_upto = gpu_fence;
-		gpu_failed_space = blamed;
-		gpu_failed_any = true;
-		*word = gpu_fence;              /* (every waiter let go: what it waited for will not come) */
-		to_memory((vm_offset_t)word, 4);
-		thread_wakeup((event_t)&gpu_irq_event);  /* (11-19: ... at once, not at their next look) */
+		if (release) {
+			gpu_failed_after = failed_after;
+			gpu_failed_upto = failed_upto;
+			gpu_failed_space = blamed;
+			gpu_failed_any = true;
+			*word = gpu_fence;      /* (every waiter let go: what it waited for will not come) */
+			to_memory((vm_offset_t)word, 4);
+			thread_wakeup((event_t)&gpu_irq_event);  /* (11-19: ... at once, not at their next look) */
+		}
 		gpu_recoveries++;
 		gpu_recovered_at[2] = gpu_recovered_at[1];
 		gpu_recovered_at[1] = gpu_recovered_at[0];
@@ -5647,6 +5640,47 @@ hakios_gpu_recover(void)
 		hang_still_since = 0;
 	}
 	lck_mtx_unlock(&gpu_gov_mtx);
+	return ok;
+}
+
+/* (the watch's three times within a minute: after that the GPU is left as it is) */
+static bool
+gpu_recover_allowed(void)
+{
+	uint64_t began = mach_absolute_time(), minute;
+
+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+	if (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute) {
+		if (gpu_recoveries < 1000) {
+			printf("adreno: THE GPU HAS HUNG AGAIN: three times within a minute; it is not brought back any more\n");
+			gpu_recoveries = 1000;
+		}
+		return false;
+	}
+	return true;
+}
+
+bool
+hakios_gpu_recover(void)
+{
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	uint64_t began = mach_absolute_time(), ns;
+	uint32_t done;
+	struct gpu_space *blamed;
+	bool ok;
+
+	if (!gpu_recover_allowed()) {
+		return false;
+	}
+	to_memory((vm_offset_t)word, 4);
+	done = *word;
+	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
+	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
+	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
+	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
+	    gpu_recoveries + 1);
+	hakios_gpu_report("hung");
+	ok = gpu_core_restart(true, done, gpu_fence, blamed);
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 	printf("adreno: %s after %llu ms; submissions %u to %u are lost\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
 	    ns / NSEC_PER_MSEC, done + 1, gpu_fence);
@@ -5773,6 +5807,67 @@ hakios_gpu_state(const char *why, uint32_t fence)
 }
 
 /*
+ * The one retry (task: reset and retry a parked client submission exactly once). A park with CP_HW_FAULT == 0 and
+ * CP_INTERRUPT_STATUS == 0 has no command the CP refused and no fault address: the whole pipeline is parked, which is
+ * the signature hakios-metal documents ("no fault register was set in any hang measured"). So reset the core the same
+ * way gpu_recover=1 does, without letting the waiters go (a recovery moves the fence word; that would make the client
+ * believe its frame is done with zeros) and without blaming the space, then submit the same command buffers again.
+ * The retry's fence is newer than the client's, so the client's buffers are done when the retry completes.
+ */
+static uint32_t gpu_retried_fence;              /* the submission a retry was already made for (0: none) */
+
+void hakios_gpu_ib_compare(uint32_t fence);     /* iokit/Kernel/hakios.gpu.cpp: the IB bytes against one that drew */
+
+static void
+gpu_park_retry(uint32_t fence)
+{
+	uint32_t fault, cpint, retry;
+
+	if (!gpu_kept || gpu_asleep || !core_runs || fence == 0 || fence == gpu_retried_fence) {
+		return;                                 /* (once per submission, and never without a running core) */
+	}
+	if (hakios_gpu_done(fence)) {
+		return;                                 /* (the word already advanced: nothing parked) */
+	}
+	if (cp_ib_fence != fence || cp_ib_count == 0) {
+		return;                                 /* (not the submission the IB record holds: do not guess) */
+	}
+	fault = rd(gpu.base + CP_HW_FAULT);
+	cpint = rd(gpu.base + CP_INTERRUPT_STATUS);
+	if (fault != 0 || cpint != 0) {
+		printf("adreno: gpu: submission %u stalled with a fault (CP fault %#x, CP int %#x): not retried\n", fence, fault,
+		    cpint);
+		return;
+	}
+	gpu_retried_fence = fence;
+	printf("adreno: gpu: the first submission parked with no fault; reset and retry\n");
+	if (!gpu_recover_allowed()) {
+		return;
+	}
+	if (!gpu_core_restart(false, 0, 0, NULL)) {
+		printf("adreno: gpu: ... the retry was not made: the GPU did not come back\n");
+		return;
+	}
+	/* (the same command buffers, the same space; a new fence number, so the client's old one is done when this is) */
+	retry = gpu_submit(NULL, cp_ib_address, cp_ib_words, cp_ib_count);
+	if (retry == 0) {
+		printf("adreno: gpu: ... the retry was not taken (the ring had no room)\n");
+		return;
+	}
+	for (uint32_t waited = 0; waited < 1000 && !hakios_gpu_done(retry); waited++) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (hakios_gpu_done(retry)) {
+		printf("adreno: gpu: ... the retry drew (fence %u, %u command buffer(s), %s)\n", retry, cp_ib_count,
+		    "the client's next wait finds its frame");
+	} else {
+		printf("adreno: gpu: ... the retry parked too (fence %u, word %u, IB1 %#llx rem %u): the command content is "
+		    "the same and the pipeline parks again\n", retry, hakios_gpu_fence_word(),
+		    (unsigned long long)hakios_gpu_ib_base(), rd(gpu.base + CP_IB1_REM_SIZE));
+	}
+}
+
+/*
  * A submission that has not come back, reported once per fence and WITHOUT adreno_loud (the fault lines): the word, the
  * CP's pointers, and then the translation state of every page the CP must have fetched. Called by gpuWait() when its
  * patience runs out.
@@ -5800,6 +5895,10 @@ hakios_gpu_stall(uint32_t fence)
 	    rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16, rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_INTERRUPT_STATUS),
 	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_PROTECT_STATUS));
 	cp_translation_dump("a stalled submission", cp_ib_address, cp_ib_words, cp_ib_count);
+	/* (file:line of the dwords: the parked IB against the last one that completed; loud) */
+	hakios_gpu_ib_compare(fence);
+	/* (the reset and one retry; its verdict always prints) */
+	gpu_park_retry(fence);
 	if (space_faulted(&core_space)) {
 		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
 	}
