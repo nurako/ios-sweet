@@ -1,5 +1,46 @@
 
-## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: hand the CP back to the shared tables before a client's are recycled
+
+Measured state: with `gpu_spaces=1 gpu_table_update=1` the **first** client
+submission of a boot draws (gl_test 1080x2400, 124 ms, 26% pixels, on the
+panel); the second and third `gl_test` in the same boot wait out the 2 s cap and
+the fence word never lands. Every later submission differs from the working ones
+in one way: the previous client's space was **freed**, its tables zeroed and put
+on the spare list, and the next client's space was made from those pages.
+
+The command processor translates its indirect buffers through the table
+`CP_SMMU_TABLE_UPDATE` last gave it, and a processor write to the SMMU
+context's TTBR0 (`space_load()`) does not move that copy. So after the first
+client exits, the CP still named a pagetable that `space_free()` had zeroed and
+recycled -- possibly as a different level of the next space. Fix: before those
+tables are cleared, `ring_core_space_return()` puts the same table-update packet
+for `core_space` in the ring (the ring is mapped in the old tables, and they are
+still whole while the CP reads it), followed by a fence packet, and waits for
+the core to take it (500 ms). If it does not, the tables are kept instead of
+zeroed under the CP. The handoff takes 17 ring words and one fence number.
+
+Instrumentation for submission 2 (all under `adreno_loud=1`):
+- every submit: `submission N begins` with `ring_at/ring_sent`, free/wanted
+  words, `RPTR/WPTR`, the fence word, space/context/root and the SMMU TTBR0;
+- the **full preamble dwords** (`submission N preamble: ring A..B:` every word),
+  the table-update dwords and the fence packet `46/4/ev/addr/0/fence`;
+- the 1 ms line now has WPTR and TTBR0; the 20x1 ms probe has IB1/rem/ROQ;
+- after every wait (done or not) `hakios_gpu_state()` prints the word, RPTR/WPTR,
+  ring_at/sent, IB1/dwords/rem/ROQ, RBBM/CP int/fault/protect, space and TTBR0;
+- a >=1 s timeout prints the full `hakios_gpu_report()` **on every wait** under
+  loud (it used to print once per boot), and the hang dump now names *this*
+  submission's first non-empty IB by address and says whether it is the CP's
+  `CP_IB1_BASE`.
+
+Also fixed the ring reservation: a submission writes 31 words with the table
+update (20 without), not the 26 the room check assumed, so near the ring's end
+the last five words could be written past `CP_RB_RPTR` into unread words.
+
+0200 regenerated against the `hakios-integrate` build tree (run 46155313102,
+decf04a); `check-patch-sources` 9 match; `sweet_gpu.c` has no hunk. Not booted
+from this branch.
+
+
 
 The native-Metal reference (now `oosexgang/hakios-xnu-kernel`,
 `components/metal`; old repo `oosexgang/hakios-metal`) speaks the same
