@@ -19,26 +19,49 @@ name: userland
 #
 # If the download or the SDK's libMobileGestalt.tbd is missing, the job
 # fails with the error text from build.sh instead of uploading nothing.
+#
+# Timings (warm-cache run 46151892899, macos-15-intel): llvm 48s, Mesa 21s
+# (ninja: everything current), Theos cache 13s, Mesa cache 12s, Mesa deps 7s,
+# everything else < 5s.  Cold Mesa (45964823352) is 4m41s.
+#
+# The Mesa caches are keyed on exactly the inputs that change the dylib
+# (patches + build-mesa.sh + hakios-drm + the Xcode/SDK identity), so a cache
+# hit means libOSMesa.8.dylib is byte-for-byte the one this commit would
+# build.  gl_test, gpucheck-cli, usbsh and usbmux are compiled from the
+# checked-out sources on every run, cache hit or not: their sources are not
+# in the Mesa key, so a warm Mesa cache can never hide a change to them.
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: runner label(s) - "macos-15-intel" or "self-hosted"
+        default: macos-15-intel
 
 permissions:
   contents: read
+
+concurrency:
+  group: userland-${{ github.ref }}-${{ inputs.runner }}
+  cancel-in-progress: true
 
 env:
   THEOS_REPO: https://github.com/theos/theos
   THEOS_SHA: 8167f59de02fd32cf45b16bfcb1330dfa5c9974c
   SDK_URL: https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
   SDK_SHA256: 5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
   userland:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
+      # 26 MB + 128 MB: small enough that the Actions cache is worth using on
+      # the self-hosted runner too (unlike xnu's 450 MB dxb tree).
       - name: Cache Theos and the iOS SDK
         uses: actions/cache@v4
         with:
@@ -79,6 +102,8 @@ jobs:
           ls -d "$THEOS/sdks/iPhoneOS16.5.sdk"
 
       - name: Build usbsh and usbmux
+        # Independent of Mesa: these are libSystem/CoreFoundation programs and
+        # are rebuilt from the checkout on every run.
         run: |
           set -o pipefail
           CLANG_BIN=$(xcrun --find clang)
@@ -89,7 +114,18 @@ jobs:
 
       - name: Mesa build dependencies
         run: |
-          brew install meson ninja bison flex
+          # Install only what is missing: on the self-hosted macOS 26 x86_64
+          # VM Homebrew has no bottles and would compile from source.
+          missing=""
+          for t in meson ninja bison flex; do
+            command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+          done
+          if [ -n "$missing" ]; then
+            echo "brew install$missing"
+            brew install $missing
+          else
+            echo "meson/ninja/bison/flex already installed"
+          fi
           # macOS ships bison 2.3, which cannot parse ir3_parser.y (%code needs >= 2.6)
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
@@ -98,37 +134,80 @@ jobs:
       - name: llvm tools (llvm-ar, llvm-ranlib, llvm-strip for Mesa)
         run: |
           # Xcode's toolchain does not ship llvm-ar/ranlib/strip on the runners.
-          brew install llvm
+          # 48s on a fresh macos-15-intel image; nothing to do on a warm one.
+          if ! command -v llvm-ar >/dev/null 2>&1; then
+            brew install llvm
+          fi
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           "$(brew --prefix llvm)/bin/llvm-ar" --version | head -1
 
-      - name: Cache the Mesa source and build tree
-        uses: actions/cache@v4
+      - name: Record the toolchain for the Mesa cache key
+        # libOSMesa is linked against a specific iOS SDK; a new Xcode image must
+        # not reuse a dylib built by the old one. The cache path is the SDK, so
+        # this also invalidates the tree when the image moves.
+        run: |
+          xcodebuild -version
+          MESA_TOOLCHAIN="$(xcodebuild -version | head -1 | tr -d ' \n')-$(uname -m)"
+          echo "MESA_TOOLCHAIN=$MESA_TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "Mesa cache toolchain: $MESA_TOOLCHAIN"
+
+      - name: Restore the Mesa source and build tree
+        id: mesa-tree
+        uses: actions/cache/restore@v4
         with:
           path: hakios-port-userland/build
-          key: mesa-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
+          key: mesa-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
 
-      - name: Build Mesa (freedreno) + DRM client + gl_test
-        # Additive: this only adds files to artifacts/.  The usbsh/usbmux job
-        # above is unchanged.  build-mesa.sh pins Mesa 25.0.7 and the eight
-        # patches in hakios-port-userland/mesa/patches/.
+      - name: Restore the built libOSMesa.8.dylib
+        # Only the dylib and the files build-mesa.sh derives from the same
+        # inputs. gl_test/gpucheck-cli are NOT cached: they must come from
+        # this commit's sources.
+        id: mesa-out
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            hakios-port-userland/out/libOSMesa.8.dylib
+            hakios-port-userland/out/exported-gl.txt
+            hakios-port-userland/out/gl.xml
+            hakios-port-userland/out/built-from
+          key: mesa-out-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
+
+      - name: Build Mesa only when the cached dylib is stale
+        id: mesa-build
+        working-directory: hakios-port-userland
         run: |
           set -o pipefail
-          CLANG_BIN=$(xcrun --find clang)
-          IOS_SDK="$IOS_SDK" CLANG="$CLANG_BIN" hakios-port-userland/build-userland-gpu.sh
+          # build-mesa.sh writes this exact digest into out/built-from, from
+          # exactly these files; anything else it reads is pinned (Mesa 25.0.7
+          # tarball sha256) or the toolchain, which is in the cache key.
+          want=$(cat mesa/patches/*.patch hakios-drm/* | shasum -a 256)
+          got=$(cat out/built-from 2>/dev/null || true)
+          if [ -f out/libOSMesa.8.dylib ] && [ "$want" = "$got" ]; then
+            echo "Mesa: cached libOSMesa.8.dylib was built from exactly these inputs: $want"
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Mesa: rebuilding (cached: ${got:-none}; sources: $want)"
+            CLANG=$(xcrun --find clang) ./build-mesa.sh
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build gl_test from the checked-out source
+        working-directory: hakios-port-userland
+        run: |
+          set -o pipefail
+          # Always compiled, even when Mesa came from the cache: gl_test.c is
+          # not part of the Mesa key.
+          CLANG=$(xcrun --find clang) ./build.sh
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          cp hakios-port-userland/out/gl_test \
-             hakios-port-userland/out/libOSMesa.8.dylib \
-             hakios-port-userland/out/exported-gl.txt \
-             "$GITHUB_WORKSPACE/artifacts/"
+          cp out/gl_test out/libOSMesa.8.dylib out/exported-gl.txt "$GITHUB_WORKSPACE/artifacts/"
 
       - name: Build gpucheck-cli (ios-gpu-check tests, off screen)
+        working-directory: hakios-port-userland
         run: |
           set -o pipefail
-          CLANG_BIN=$(xcrun --find clang)
-          IOS_SDK="$IOS_SDK" CLANG="$CLANG_BIN" \
-            hakios-port-userland/tools/gpu-check/build-gpucheck-cli.sh
-          cp hakios-port-userland/out/gpucheck-cli "$GITHUB_WORKSPACE/artifacts/"
+          # Independent compile, like gl_test: same reason.
+          CLANG=$(xcrun --find clang) tools/gpu-check/build-gpucheck-cli.sh
+          cp out/gpucheck-cli "$GITHUB_WORKSPACE/artifacts/"
 
       - name: Sign every Mach-O artifact (ad-hoc)
         run: |
@@ -160,12 +239,20 @@ jobs:
             -o artifacts/sweet-autorun userland/sweet-autorun.c
           codesign -f -s - artifacts/sweet-autorun || true
 
-      - name: Report what was built
+      - name: Report what was built and from which sources
         run: |
           ls -l artifacts
           for f in artifacts/*; do
             file "$f"
           done
+          # Proof that the two independent binaries came from this checkout
+          # rather than from a cache: these are the hashes compiled above.
+          echo "== sources"
+          shasum -a 256 \
+            hakios-port-usb/userland/src/usbsh.c \
+            hakios-port-usb/userland/src/usbmux.c \
+            hakios-port-userland/userland/gl_test.c \
+            hakios-port-userland/tools/gpu-check/gpucheck-cli.c
 
       - uses: actions/upload-artifact@v4
         with:
@@ -173,3 +260,22 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Save the Mesa build tree
+        # Only when this run built something; a cache hit has nothing to add.
+        if: ${{ success() && steps.mesa-build.outputs.built == 'true' && steps.mesa-tree.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: hakios-port-userland/build
+          key: mesa-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
+
+      - name: Save the built libOSMesa.8.dylib
+        if: ${{ success() && steps.mesa-build.outputs.built == 'true' && steps.mesa-out.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            hakios-port-userland/out/libOSMesa.8.dylib
+            hakios-port-userland/out/exported-gl.txt
+            hakios-port-userland/out/gl.xml
+            hakios-port-userland/out/built-from
+          key: mesa-out-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
