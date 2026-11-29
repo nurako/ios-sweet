@@ -83,6 +83,7 @@ uint32_t hakios_gpu_ib_rem(void);
 uint32_t hakios_gpu_roq_ib1(void);
 uint64_t hakios_gpu_ib_base(void);
 void hakios_gpu_state(const char * why, uint32_t fence);
+void hakios_gpu_stall(uint32_t fence);
 void hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr);
 void hakios_gpu_ib_dump(const char *why);       /* defined below, called from bsd/dev/hakios.adreno.c */
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -574,9 +575,13 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		delay_for_interval(again, NSEC_PER_USEC);
 		IOLockLock(gGPULock);
 	}
-	if (milliseconds >= 1000 && (!gGPUReported || gGPULoud)) {
-		gGPUReported = true;
-		hakios_gpu_report("no answer");
+	if (milliseconds >= 1000) {
+		/* (the fault lines, always and once per stalled fence: the word, the CP's pointers and the page walk) */
+		hakios_gpu_stall(fence);
+		if (!gGPUReported || gGPULoud) {
+			gGPUReported = true;
+			hakios_gpu_report("no answer");
+		}
 	}
 	if (gGPULoud) {
 		uint64_t ns;

@@ -770,3 +770,41 @@ How to read the histogram on the next boot (`gl_test 6`):
 - console over it: panel-after has non-black rows/beyond the source's max, and
   `N of 2400 copied rows differ` grows with `adreno_loud` -- the console shares the
   framebuffer, so this is log text, not the GPU.
+
+## 23. 2026-11-29: step 20's fault is the RPTR writeback to IOVA 0, not the CP's fetch
+
+The probe's `THE SMMU REFUSED the 3D core: status 0x80000402, address 0, syndrome 0x20032` when
+`CP_RB_CNTL.NO_UPDATE` (bit 27) was cleared for the whole boot is a **write** fault at IOVA 0: with
+NO_UPDATE clear the microcode copies its read pointer to `CP_RB_RPTR_ADDR` (0x0804/0x0805), which this
+driver never programs. NO_UPDATE hid it because no writeback happened. Adreno650's repeat-submit fix
+("Submit failures 2480 -> 0") is both halves: bit 27 **off** and `CP_RB_RPTR_ADDR` = a mapped page,
+with the read position taken from memory.
+
+What the page walk can and cannot show: our tables are 39-bit, three levels (`T0SZ 25`), so a walk is
+L1 (1 GiB) -> L2 (2 MiB) -> L3 (4 KiB); there is no L0. The walk in `space_walk()` reads those tables
+through the same one-word `rd()`. It reports the **SMMU's** view (the TTBR0 this processor wrote); the
+CP's private table copy (what `CP_SMMU_TABLE_UPDATE` installs) is not readable from here, which is why
+the log states both numbers.
+
+Added:
+- `cp_rptr()`: one reader of the CP's read position (register, or the memory shadow with
+  `gpu_rptr_shadow=1`); every room/drain/kick/hung/log use goes through it.
+- `cp_rptr_shadow_enable(seed)` at every `step_core_start()` (boot and wake; GX power loses
+  `CP_RB_RPTR_ADDR` and `CP_RB_CNTL`): programs the address, clears bit 27, seeds the shadow with the
+  ring's end. Default **off** (`gpu_rptr_shadow=0`): on, it changes the boot probe too.
+- `cp_translation_dump()`: first client submission and `hakios_gpu_stall()` (always, once per stalled
+  fence): SMMU `gsCR0/SMR0/S2CR0`, context `SCTLR/TCR/TTBR0(+ASID)/TCR2/FSR/FAR/FSYNR0`, CP
+  `RB_BASE/RB_CNTL/RB_RPTR/RPTR_ADDR/SQE/IB1`, and a per-4 KiB-page walk of ring + SQE + scratch +
+  every IB + the page past each end; verdict line `every page the CP can fetch is translated` or
+  `FIRST NOT PRESENT 0x...`.
+- Ring and SQE get one extra mapped zero page (`CORE_RING_SIZE + 4096`, `size - 4 + 4096`) so a chunk
+  fetch starting in the last page cannot fault (`RING_WORDS` unchanged).
+- Fence page cleaned before every kick; `hakios_gpu_done()` already invalidates before reading
+  (ios-guacamole's stale-zero).
+- `gpu_submit()` restores NO_UPDATE (one line) if it finds bit 27 clear with a 0 writeback address.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1
+gpu_table_update=1 gpu_rptr_shadow=1`. Expect `the CP copies its read position to 0x1200050`, step 20
+`ring read up to N` from the shadow (N = 9), the first submission's `CP fetch pages: ... every page ...
+translated`, and a second `gl_test` reaching `fence 2 DONE`. `FIRST NOT PRESENT` names the page to map;
+a step-20 address-0 fault means the writeback was not programmed and `gpu_rptr_shadow` must go back to 0.
