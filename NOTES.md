@@ -2643,3 +2643,26 @@ reference's SpringBoard/backboardd composite through its own EAGLContext on Mesa
 for installed apps. The compositor path is GLES, so the submit stall still gates the UI. Also, Wi-Fi
 on alioth is solved on the HakiOS stack (ath11k/LinuxKPI, 5 GHz); the UniXNU alioth "no Wi-Fi" is a
 different stack failing at PCIe DBI step 10 with ath12k, not a chip limit.
+
+## 2026-11-29 (research): repeated submissions — who hit it, and the fixes we can copy
+
+Read-only survey of the tracked trees for our per-client-SMMU symptom (first submit draws,
+later submits stall with `CP int 0`, fence never lands, ~2.1 s waits). Sources cloned into
+`/tmp/opencode/rr`, branches and commits pinned. Full table, quotes with file:line, the six
+questions and six ranked patches: `docs/reference-repeated-submits.md`.
+
+Only **FFT-infra/Adreno650** (`alioth-ring`, `70771a7`) reproduced it on the same A650
+(`0x06050002`) and fixed it: (1) `CP_RB_CNTL.NO_UPDATE` **off** and read the RPTR shadow
+("every submission after the first returned kIOReturnBusy", Submit failures 2480 -> 0);
+(2) the `a6xx_set_pagetable` entry **only when the context changes**, never per submit
+("sending the SRAM wait every time … parked the first self-test round"). Linux confirms the
+same early return (`a6xx_gpu.c:244-245`). `UniXNU-alioth` saw the same observable (first
+client IB fetched, never retires, `fsr 400` = no fault) but its cause was an unmapped 16 MiB
+GMEM range and secure mode, not table lifetime. `ios-guacamole` repeats submits fine on one
+shared space (fence 2, then fence 3) and its only related bug was a stale cached zero in the
+fence page. `ios-apollo` avoids per-client spaces on purpose; `AdrenoMetal` is A740.
+
+Recommendation to try first: **quarantine** — never `bzero`/recycle a space the CP has been
+switched to (alioth's "its tables stay, for good" fallback), then stop re-emitting
+`CP_SMMU_TABLE_UPDATE` when the space is unchanged and put `CP_WAIT_FOR_IDLE` in front of a
+real switch. `ring_core_space_return()` is then not needed for the free path.
