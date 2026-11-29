@@ -114,6 +114,49 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: the CP's translation state, the writeback address, and the fence page
+
+The probe's step-20 fault with `CP_RB_CNTL.NO_UPDATE` (bit 27) cleared -- `THE SMMU REFUSED the 3D core: status
+0x80000402, address 0, syndrome 0x20032` -- is a **write to IOVA 0**, not the CP's fetch: with the bit clear the
+microcode copies its read pointer to `CP_RB_RPTR_ADDR` (0x0804/0x0805), which this driver never programmed, so it
+was 0:0. That is also why NO_UPDATE hid it (no writeback, no fault) and why the same shape shows up later: the
+repeated-submission fix everyone uses (FFT-infra/Adreno650: "Submit failures 2480 -> 0") is *both* halves -- bit 27
+off **and** the writeback address mapped, read back from memory instead of the register.
+
+What this round adds (`hakios-port/kernel/bsd/dev/hakios.adreno.c`):
+
+- `cp_rptr()`: every bookkeeping read of the CP's read position (room, drain, kick, hung, logs) now goes through one
+  function that reads the register, or the memory shadow when `gpu_rptr_shadow=1`.
+- `cp_rptr_shadow_enable(seed)`, called from `step_core_start()` at every CP start (boot **and** wake, since GX power
+  loses both registers): writes `CP_RB_RPTR_ADDR = CORE_SCRATCH_ADDRESS + 0x50`, clears bit 27, seeds the shadow with
+  the ring's end the core is known to have reached. Off by default (`gpu_rptr_shadow=0`), because it changes the boot
+  probe's step 20 as well -- that is the experiment.
+- `cp_translation_dump()`: on the first client submission (and in `hakios_gpu_stall()`, which prints once per stalled
+  fence **without** loud), the SMMU context (`SCTLR/TCR/TTBR0/FSR/FAR/FSYNR0/TCR2`), the global `gsCR0/SMR0/S2CR0`, the
+  CP's `CP_RB_BASE/CNTL/RPTR/RPTR_ADDR`, the SQE base and IB1, and a hand walk (L1 1 GiB -> L2 2 MiB -> L3 4 KiB; no
+  L0 at 39 bits) of every 4 KiB page the CP can fetch for the ring, the microcode, the scratch page and each IB, plus
+  the page past each buffer's end. One always-printed verdict line ends in `every page the CP can fetch is translated`
+  or `FIRST NOT PRESENT <addr>`. If NO_UPDATE is clear with a 0 writeback address it says so.
+- The ring and the microcode each get one extra zeroed page after their last (`CORE_RING_SIZE + 4096`,
+  `size - 4 + 4096`), mapped in every space, so a chunk fetch that starts in the last page cannot fault; `RING_WORDS`
+  is unchanged.
+- Fence coherence (ios-guacamole ios16): the fence page is cleaned before every kick (`gpu_submit()` and the ring
+  hand-back); reads already invalidate it in `hakios_gpu_done()`.
+- `gpu_submit()` refuses to leave NO_UPDATE clear with an unprogrammed writeback address (puts the bit back, one line).
+
+Boot command for the experiment:
+
+```
+adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1 gpu_rptr_shadow=1
+```
+
+Look for: `adreno: gpu: the CP copies its read position to 0x1200050 (starts at 0; ...)`, then
+`adreno: 20: the 3D core has done it (ring read up to N)` from the shadow; at the first client submission
+`adreno: the first client submission: CP fetch pages: TTBR0 ... ring ...: N/N pages ...; every page the CP can fetch
+is translated`; a second `gl_test` should complete with `fence 2 DONE`. If instead `FIRST NOT PRESENT 0x...` appears,
+that address is the page to map next. If step 20 fails with the same address-0 fault, the writeback was not
+programmed/translated and the boot arg must go back to 0.
+
 ## 2026-11-29 (gpu2) - GPU: where the picture lands on the panel (and the console on top of it)
 
 The panel copy (`MiniIOMobileFramebufferShow()`, `hakios-port/adapter/hakios_gpu_adapter.c`) was a plain
