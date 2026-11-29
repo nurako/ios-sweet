@@ -117,9 +117,14 @@ jobs:
           # Install only what is missing: on the self-hosted macOS 26 x86_64
           # VM Homebrew has no bottles and would compile from source.
           missing=""
-          for t in meson ninja bison flex; do
+          for t in meson ninja flex; do
             command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
           done
+          # macOS ships /usr/bin/bison 2.3: present, but too old for Mesa's %code.
+          bison_major=$(bison --version 2>/dev/null | head -1 | sed -n 's/.*) \([0-9]*\)\..*/\1/p')
+          if [ -z "$bison_major" ] || [ "$bison_major" -lt 3 ]; then
+            missing="$missing bison"
+          fi
           if [ -n "$missing" ]; then
             echo "brew install$missing"
             brew install $missing
