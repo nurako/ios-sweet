@@ -187,7 +187,7 @@ static void *
 probe(void *unused)
 {
 	(void)unused;
-	Class window_server = objc_getClass("CAWindowServer");
+	Class window_server = (Class)objc_getClass("CAWindowServer");
 	SEL running = sel_registerName("serverIfRunning"), displays = sel_registerName("displays");
 	id server = nil;
 

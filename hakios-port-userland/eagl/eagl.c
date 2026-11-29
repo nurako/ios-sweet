@@ -4922,7 +4922,7 @@ my_sharegroup(id self, SEL selector)
 	 */
 	if (app_role && e != NULL) {
 		if (e->sharegroup == nil) {
-			Class group = objc_getClass("EAGLSharegroup");
+			Class group = (Class)objc_getClass("EAGLSharegroup");
 
 			e->sharegroup = group != Nil ? class_createInstance(group, 0) : nil;
 		}
@@ -4977,7 +4977,7 @@ app_sharegroup_setDebugLabel(id self, SEL selector, id label)
 static void
 app_sharegroup_dealloc(id self, SEL selector)
 {
-	struct objc_super super = { self, objc_getClass("NSObject") };
+	struct objc_super super = { self, (Class)objc_getClass("NSObject") };
 
 	(void)selector;
 	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, sel_registerName("dealloc"));
@@ -6583,7 +6583,7 @@ present_now(id self, SEL selector, unsigned long target)
 	struct app_drawable *d;
 	GLint renderbuffer = 0, read = 0, draw = 0;
 	GLboolean scissor;
-	Class transaction = objc_getClass("CATransaction");
+	Class transaction = (Class)objc_getClass("CATransaction");
 	unsigned i, way;
 	uint64_t entered = now_us(), began, waited;
 	static unsigned refused;
@@ -6992,7 +6992,7 @@ app_present_at(id self, SEL selector, unsigned long target, double when)
 static void
 my_dealloc(id self, SEL selector)
 {
-	struct objc_super super = { self, class_getSuperclass(objc_getClass("EAGLContext")) };
+	struct objc_super super = { self, class_getSuperclass((Class)objc_getClass("EAGLContext")) };
 	struct eagl *e = context_of(self);
 
 	if (e != NULL) {
@@ -7099,7 +7099,7 @@ install(void)
 		{ "initWithAPI:", (IMP)app_initWithAPI, false },
 		{ "initWithAPI:sharegroup:", (IMP)app_initWithAPI_sharegroup, false },
 	};
-	Class class = objc_getClass("EAGLContext");
+	Class class = (Class)objc_getClass("EAGLContext");
 	unsigned replaced = 0;
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
@@ -7339,7 +7339,7 @@ install(void)
 			{ "setDebugLabel:", (IMP)app_sharegroup_setDebugLabel },
 			{ "dealloc", (IMP)app_sharegroup_dealloc },
 		};
-		Class group = objc_getClass("EAGLSharegroup");
+		Class group = (Class)objc_getClass("EAGLSharegroup");
 
 		for (unsigned i = 0; group != Nil && i < sizeof(group_methods) / sizeof(group_methods[0]); i++) {
 			SEL selector = sel_registerName(group_methods[i].name);

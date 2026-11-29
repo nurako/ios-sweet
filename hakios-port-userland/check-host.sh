@@ -22,13 +22,30 @@ echo 'check-host.sh: gl_test.c syntax OK (uint64_t format warnings are Linux-onl
 "$CC" -fsyntax-only -Wall -Wextra -I check-shims userland/gl_osmesa.c
 echo 'check-host.sh: gl_osmesa.c syntax OK'
 
+# The EAGL library's four C files (the ported reference plus hakios_show.c) parse with a table
+# generated from Mesa's gl.xml and an exported-gl list. Those two files come from a Mesa build
+# (out/), so this runs only where one is present; on a fresh Linux checkout it is skipped.
+if [ -f out/gl.xml ] && [ -f out/exported-gl.txt ]; then
+	mkdir -p obj
+	python3 userland/mkeagl.py userland/eagl_slots.txt out/gl.xml out/exported-gl.txt eagl/eagl.c > obj/eagl_gen.h
+	# (host pthread_t is an integer and Darwin's is a pointer: those two warnings are the host's)
+	"$CC" -fsyntax-only -fblocks -Wall -Wextra -Wno-int-conversion -Wno-incompatible-pointer-types \
+		-Wno-pointer-integer-compare -Wno-conditional-type-mismatch -Wno-cast-function-type-mismatch \
+		-Wno-frame-address -Wno-unused-function -Wno-unused-but-set-variable \
+		-I obj -I check-shims -include check-shims/compat.h \
+		eagl/eagl.c eagl/gl_osmesa.c eagl/ca_probe.c eagl/hakios_show.c
+	echo 'check-host.sh: EAGL sources syntax OK (against the Mesa gl.xml table)'
+else
+	echo 'check-host.sh: EAGL full parse skipped (no out/gl.xml + out/exported-gl.txt; run build-mesa.sh first)'
+fi
+
 "$CC" -fsyntax-only -Wall -Wextra -I check-shims eagl/hakios_show.c
 echo 'check-host.sh: eagl/hakios_show.c syntax OK'
 
 # The ObjC casts of objc_msgSend are the SDK's own pattern; host clang 23 warns
 # about them (-Wcast-function-type-mismatch), the iOS compiler does not.
 "$CC" -fsyntax-only -Wall -Wextra -Wno-cast-function-type-mismatch -I check-shims eagl/eagl_test.c
-echo 'check-host.sh: eagl/eagl_test.c syntax OK (eagl/eagl.c needs the iPhoneOS SDK)'
+echo 'check-host.sh: eagl/eagl_test.c syntax OK'
 
 for s in *.sh; do bash -n "$s"; done
 echo 'check-host.sh: shell syntax OK'

@@ -8,11 +8,11 @@ Status: 2026-11-29, branch `hakios-eagl` (from `hakios-integrate`). Reference re
 
 | reference (`devices/redmi-k40/overlays/userland/src/`, @367a1f6) | ours | state |
 | --- | --- | --- |
-| `eagl.c` (7 346 lines, 295 533 B) | `eagl/eagl.c` | verbatim + 3 edits, below |
+| `eagl.c` (7 346 lines, 295 533 B) | `eagl/eagl.c` | verbatim + the hook in §3 + five `(Class)` casts |
 | `gl_osmesa.c` (315 lines) | `eagl/gl_osmesa.c` | verbatim (needs `OSMesaHakiosCopy`, already in `mesa/patches/osmesa-hakios-copy.patch`) |
 | `hakios.gl.h` (43 lines) | `eagl/hakios.gl.h` | verbatim (the K40 version: `create_shared`, `has_current`, `is_current`, `copy`) |
 | `pvrtc.h` (192 lines) | `eagl/pvrtc.h` | verbatim (PVRTC decode used by `app_glCompressedTexImage2D`) |
-| `ca_probe.c` (272 lines) | `eagl/ca_probe.c` | verbatim (diagnostics; called from `install()`) |
+| `ca_probe.c` (272 lines) | `eagl/ca_probe.c` | verbatim + one `(Class)` cast |
 | `eagl_slots.txt` (414 lines) | `userland/eagl_slots.txt` | already ported, byte-identical |
 | `mkeagl.py` (184 lines) | `userland/mkeagl.py` | already ported, byte-identical |
 | `build.sh` lines 344-355 (the `python3 mkeagl.py` + `clang -dynamiclib` recipe) | `build-eagl.sh` | rewritten for this tree (`/usr/local/lib`, ad-hoc sign) |
@@ -55,8 +55,9 @@ the application methods (`app_role`). That is why one `libhakios.gl.dylib` serve
   refresh diagnostics. So the plumbing to port was the `bounds`/`contentsScale` read and
   the `setContents:`+CATransaction handoff, both in `eagl.c`.
 
-## 3. The three edits to `eagl.c` (everything else is verbatim)
+## 3. The edits to `eagl.c` (everything else is verbatim)
 
+The hook (three hunks):
 1. `#include "hakios_show.h"`.
 2. `static int show_panel;` next to `app_last`, set in `install()` from the environment
    (`EAGL_SHOW_PANEL`).
@@ -66,6 +67,11 @@ the application methods (`app_role`). That is why one `libhakios.gl.dylib` serve
    the kernel has no page-flip/CA composition of these surfaces yet, so a shell-run test
    asks for the frame to be copied to the panel. It is **off by default** so an
    application that loads the library does not overwrite the window server's screen.
+
+Plus six `(Class)` casts on `objc_getClass()` (`eagl.c` lines 4925, 4983, 6586, 7102,
+7342; `ca_probe.c` 190). The reference's older `xnu-clang` accepted `id` where a
+`Class` is wanted; current Xcode clang makes that `-Wincompatible-pointer-types` an
+error in C99. No behaviour changes.
 
 `hakios_show.c` (new, 80 lines) is the only file with no reference counterpart.
 
@@ -109,26 +115,37 @@ frames a second of four coloured quadrants plus a moving magenta triangle. It pr
 `eagl_test:` lines for each step (renderer string, storage, framebuffer, frame number,
 present result, a centre pixel) and leaves the last frame on the panel through 0x7f.
 
-## 6. Unverified here (needs macOS + the iPhoneOS SDK, and a boot)
+## 6. Verified here, and what still needs the macOS SDK and a boot
 
-Syntax-checked on this Linux host: `hakios_show.c` and `eagl_test.c` (see
-`check-host.sh`). **Not** syntax-checked/compiled here (no SDK, no ObjC/IOSurface
-headers): `eagl.c`, `gl_osmesa.c`, `ca_probe.c`, `pvrtc.h`, and the link steps. The
-specific symbols that must resolve on CI, and cannot be checked on Linux:
+**Verified on this Linux host** (`check-host.sh`, host clang 23, no iOS SDK):
 
+* `eagl_test.c` and `hakios_show.c` parse with the `check-shims/` declarations.
+* all four EAGL C files (`eagl.c`, `gl_osmesa.c`, `ca_probe.c`, `hakios_show.c`)
+  parse against a real `eagl_gen.h` from `mkeagl.py` (Khronos `gl.xml` + a CI
+  `exported-gl.txt` from an earlier Mesa build), with the host-Darwin pthread
+  difference suppressed. `mkeagl.py` recognised 30 `my_gl*` and 19 `app_gl*`
+  functions and produced a 0x2148-byte table (fits the 0x440-entry `SLOTS`).
+
+**Not verified here — needs macOS + iPhoneOS16.5.sdk, then a boot:**
+
+* Compiling and linking for arm64 iOS, ad-hoc signing (`codesign`), and the
+  generated header against **this** commit's libOSMesa (the local check used an
+  older `tmpwork/ul7/exported-gl.txt`). The link will fail loudly if a
+  `gl*` the table passes on is not exported.
 * `OSMesaHakiosCopy` (`weak_import`, `osmesa-hakios-copy.patch`) and
   `_mesa_glapi_get_context` / `_mesa_glapi_set_context` / `_mesa_glapi_set_dispatch`
   from `libOSMesa.8.dylib` (used by `gl_osmesa.c`).
-* `IOSurfaceCreate/GetBaseAddress/GetBytesPerRow/Lock/Unlock/IsInUse/GetSeed/
-  SetValue/GetID` (IOSurface.framework), `CF*`, `dispatch_*` (libSystem),
-  `sys_dcache_flush` (`libkern/OSCacheControl.h`), `pthread_main_np`,
-  `pthread_mach_thread_np`, `thread_act_array_t`/`task_threads` (mach).
-* the generated `obj/eagl_gen.h`: whether every `gl*` that `mkeagl.py` passes on is in
-  `out/exported-gl.txt`; the generator prints the count of entries it could not fill
-  and CI will fail at link if one is missing.
+* `IOSurfaceCreate/GetBaseAddressOfPlane/GetBytesPerRow.../Lock/Unlock/IsInUse/
+  GetSeed/SetValue/CopyValue/GetID`, `CF*`, `dispatch_*`, `sys_dcache_flush`,
+  `pthread_main_np`, `pthread_mach_thread_np`, `task_threads`/`thread_get_state`
+  and `arm_thread_state64_*` (the reference's watch-dog code) — all declared by
+  the real SDK, stubbed in `check-shims/` here.
 * `-[EAGLContext ...]` selector names on iOS 16.5 (20F66): `install()` logs a
-  `hakios-gl: EAGLContext has no ...` line for any it cannot find; `eagl_test` checks
-  that `-initWithAPI:` and `+setCurrentContext:` produced a live Mesa context.
-* the actual panel copy: `0x7f` needs `show()`'s user pointer to be the IOSurface's
-  mapped base (it is), `rowBytes >= 4*width` (IOSurface aligns to 64), and the GPU to
-  be finished (`present_now` does `glFinish()` first).
+  `hakios-gl: EAGLContext has no ...` line for any it cannot find; `eagl_test`
+  then fails at `-initWithAPI:` with a clear line.
+* the panel copy itself: `0x7f` needs `show()`'s user pointer to be the
+  IOSurface's mapped base (it is), `rowBytes >= 4*width` (IOSurface aligns to 64)
+  and the GPU finished (`present_now` does `glFinish()` first). The IOSurface
+  path through `0x7e` has still not been exercised on the phone by any ported
+  client; this is the first one that will.
+
