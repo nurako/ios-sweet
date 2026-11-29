@@ -880,3 +880,27 @@ experiments:
 
 Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
 gpu_rptr_shadow=1 gpu_wc=0 gpu_ib_chunks=1`.
+
+## 27. 2026-11-29: the chunk path's ring write is right; the tail check and the retry were not
+
+Replay of the emitter's exact call order for the phone's numbers (submission 1 = 8 chunks, submission 2 = 1,
+`gpu_exact=0`, table update on): 64 + 36 words from ring 123 -> **223**, completion packet in words 218..222,
+i.e. the last five. So `wanted` (22 + 11 + 4*count; the WFI word is reserved even when gpu_exact=0 removes it) is
+never short, a chunk packet is 4 words (header + addr lo/hi + size), and nothing follows the fence event. The
+`rem 63` in a 256-dword chunk says the CP fetched it and parked in the pipeline, not in a fetch.
+
+Wrong were the check and the retry:
+
+- `ring_tail_say()` looked at the last 8 words ending at **`ring_at`**, which after a later submission or a retry
+  is another fence's tail. It now uses the per-submission record `{fence, IB list, ring_from, ring_to}`
+  (`cp_submissions[8]`), `ring_to` set **after** `ring_send()` (recording it before the emission was a
+  bookkeeping bug in the first cut), and prints when `ring_at` has moved past it.
+- **Emitter self-check** after `ring_send()` (loud): `submission N: the fence packet is the last thing in the ring
+  (words A..B)` or `THE FENCE PACKET IS NOT THE RING'S TAIL (found X, last is 3): ...` with the 8 words.
+- **Retry**: `gpu_park_retry()` now re-emits `cp_submission_of(fence)`'s list (the chunk list that parked), not
+  the newest submission's. A list truncated by the 16-IB record is refused with a line.
+- `cp_translation_dump()` at a stall now walks that same submission's IBs.
+
+Boot: `... gpu_ib_chunks=1 gpu_exact=0`, `gl_test`. Expect `submission 1: the fence packet is the last thing in
+the ring (words 123..187)`, and on a stall `submission 1's ring range is ... 123..187` plus
+`the retry drew (fence N, 8 IB(s) of submission 1 re-emitted, ...)`.
