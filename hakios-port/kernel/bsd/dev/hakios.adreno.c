@@ -2729,7 +2729,13 @@ step_core_power(void)
 #define RBBM_SECVID_TSB_TRUSTED_SIZE GPU_WORD(0xf802)
 #define RBBM_SECVID_TSB_CNTL    GPU_WORD(0xf803)
 #define RBBM_SECVID_TSB_ADDR_MODE_CNTL GPU_WORD(0xf810)
-#define CP_RB_CNTL_VALUE        (12u | 2u << 8 | 1u << 27)      /* 2^12 pairs of words; do not copy the read position to memory */
+/*
+ * 2^12 pairs of words, RB_BUFSZ 2. Bit 27 is NO_UPDATE ("do not copy the read
+ * position to memory"): the reference port (FFT-infra/Adreno650, alioth-ring)
+ * found that leaving it set hides the CP's own RPTR shadow, and that clearing
+ * it turned "Submit failures 2480 -> 0" on this same GPU. Cleared here.
+ */
+#define CP_RB_CNTL_VALUE        (12u | 2u << 8)
 
 /* commands (Mesa's adreno_pm4.xml); a packet is a header word and so many more */
 #define CP_NOP                  0x10
@@ -3820,7 +3826,8 @@ static volatile uint64_t gpu_busy_total; /* ... the same, never set back: the go
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static TUNABLE(uint32_t, gTableUpdate, "gpu_table_update", 0);
-static TUNABLE(uint32_t, gSpaceReturn, "gpu_space_return", 0);   /* (hand the CP back before a space is freed; regression on the first submit) */
+static TUNABLE(uint32_t, gSpaceReturn, "gpu_space_return", 0);
+static void *cp_table_space;            /* (the space whose tables the CP was last given; Linux re-sends only on a change) */   /* (hand the CP back before a space is freed; regression on the first submit) */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
@@ -4931,7 +4938,7 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	 * the five words of the fence event: near the ring's end that would let ring() write past CP_RB_RPTR into
 	 * words the core had not read (the wrap, suspect (c)).
 	 */
-	updates = gTableUpdate && gpu_spaces_on() && (gpu_space_now != NULL || switch_to != NULL);
+	updates = gTableUpdate && gpu_spaces_on() && gpu_space_now != NULL && gpu_space_now != cp_table_space;
 	wanted = 20 + (updates ? 11 : 0) + 4 * count + (switch_to != NULL ? RING_SWITCH_WORDS : 0);
 	for (int i = 0; i < 20000; i++) {
 		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
@@ -4971,8 +4978,10 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	 * a6xx_set_pagetable (and the metal reference) put CP_SMMU_TABLE_UPDATE in
 	 * the ring before the IB. Then the UCHE must drop the previous space's lines.
 	 */
-	if (gTableUpdate && gpu_spaces_on() && gpu_space_now != NULL) {
+	if (gTableUpdate && gpu_spaces_on() && gpu_space_now != NULL && gpu_space_now != cp_table_space) {
 		uint64_t root = kvtophys((vm_offset_t)gpu_space_now->root);
+
+		cp_table_space = gpu_space_now;
 
 		ring_command(CP_SET_PROTECTED_MODE, 1);
 		ring(0);
