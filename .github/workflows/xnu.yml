@@ -16,8 +16,8 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
       runner:
-        description: runner label(s) - "macos-15-intel" or "self-hosted"
-        default: macos-15-intel
+        description: runner label(s) - macos-15 (arm64, fastest), macos-15-intel, self-hosted
+        default: macos-15
   # no push trigger: run manually (`gh workflow run xnu.yml -R nurako/ios-sweet`)
   # so every push does not burn a 100-minute macOS runner
 
