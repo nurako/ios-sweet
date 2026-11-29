@@ -2729,13 +2729,16 @@ step_core_power(void)
 #define RBBM_SECVID_TSB_TRUSTED_SIZE GPU_WORD(0xf802)
 #define RBBM_SECVID_TSB_CNTL    GPU_WORD(0xf803)
 #define RBBM_SECVID_TSB_ADDR_MODE_CNTL GPU_WORD(0xf810)
+#define CP_RB_CNTL_VALUE        (12u | 2u << 8 | 1u << 27)      /* 2^12 pairs of words; do not copy the read position to memory */
 /*
- * 2^12 pairs of words, RB_BUFSZ 2. Bit 27 is NO_UPDATE ("do not copy the read
- * position to memory"): the reference port (FFT-infra/Adreno650, alioth-ring)
- * found that leaving it set hides the CP's own RPTR shadow, and that clearing
- * it turned "Submit failures 2480 -> 0" on this same GPU. Cleared here.
+ * The same without NO_UPDATE: FFT-infra/Adreno650 (alioth-ring) cleared bit 27
+ * and measured "Submit failures 2480 -> 0" on this GPU, so the CP's RPTR shadow
+ * is what a repeated submission needs. It cannot be cleared for the whole boot:
+ * with it clear from the start our own probe's step 20 (CP_ME_INIT) fails and
+ * the driver never publishes. So it is cleared once the probe is done, before
+ * the first client submission.
  */
-#define CP_RB_CNTL_VALUE        (12u | 2u << 8)
+#define CP_RB_CNTL_VALUE_SHADOW (12u | 2u << 8)
 
 /* commands (Mesa's adreno_pm4.xml); a packet is a header word and so many more */
 #define CP_NOP                  0x10
@@ -3827,6 +3830,7 @@ static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static TUNABLE(uint32_t, gTableUpdate, "gpu_table_update", 1);
 static TUNABLE(uint32_t, gSpaceReturn, "gpu_space_return", 0);
+static bool cp_rptr_shadow;
 static void *cp_table_space;            /* (the space whose tables the CP was last given; Linux re-sends only on a change) */   /* (hand the CP back before a space is freed; regression on the first submit) */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
@@ -4953,6 +4957,13 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 		printf("adreno: the ring has no room for a submission of %u words in %u free (RPTR %u, ring_at %u): not taken\n",
 		    wanted, room, rd(gpu.base + CP_RB_RPTR), ring_at);
 		return 0;
+	}
+	if (!cp_rptr_shadow) {
+		/* (step 20 of the probe needs NO_UPDATE set; a client's second submission needs it clear) */
+		wr(gpu.base + CP_RB_CNTL, CP_RB_CNTL_VALUE_SHADOW);
+		cp_rptr_shadow = true;
+		printf("adreno: gpu: the command processor now copies its read position to memory (CP_RB_CNTL %#x)\n",
+		    rd(gpu.base + CP_RB_CNTL));
 	}
 	gpu_times();
 	ring_from = ring_at;                    /* (everything this submission writes, for the preamble dump) */
