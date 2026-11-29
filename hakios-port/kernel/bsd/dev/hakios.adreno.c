@@ -3819,6 +3819,7 @@ static volatile uint64_t gpu_busy_total; /* ... the same, never set back: the go
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static TUNABLE(uint32_t, gTableUpdate, "gpu_table_update", 0);
+static TUNABLE(uint32_t, gSpaceReturn, "gpu_space_return", 0);   /* (hand the CP back before a space is freed; regression on the first submit) */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
@@ -4378,7 +4379,7 @@ ring_core_space_return(const char *why)
 	uint32_t w1 = (uint32_t)(root >> 32 & 0xffff) | (core_space.context & 0xffff) << 16;
 	bool took = false;
 
-	if (!gTableUpdate || !gpu_spaces_on() || ring_switches != 0 || !core_runs || gpu_asleep) {
+	if (!gSpaceReturn || !gTableUpdate || !gpu_spaces_on() || ring_switches != 0 || !core_runs || gpu_asleep) {
 		return true;                    /* (the CP has never been moved off the shared tables) */
 	}
 	if (++gpu_fence == 0) {
