@@ -194,7 +194,7 @@ IOSurface→window-server, not DRM.
 | missing | side | consequence |
 | --- | --- | --- |
 | `MetalPluginName` / `MetalPluginClassName` on an `IOAcceleratorES`, plus a `HakiosMetal.bundle` | kernel | Metal stays nil. Intentional; the reference leaves it nil too. OpenGL ES does not care. |
-| `eagl.c`, `ca_probe.c`, `libhakios.gl.dylib` | userland | no window-server/CoreAnimation acceleration yet; only the `gl_test`/OSMesa path is ported. |
+| `eagl.c`, `ca_probe.c`, `libhakios.gl.dylib` | userland | **ported** in `eagl/` (2026-11-29, branch `hakios-eagl`); see `eagl/PORT-NOTES.md`. `eagl_test` is the client proof; injecting the library into backboardd is not wired yet. |
 | AIR→NIR frontend | userland | no Metal shader support. Out of scope. |
 | runtime proof that our MiniIOSurface/SweetSurface accepts a *SpringBoard* surface through 0x7e | both | the kernel code exists; it has not been exercised by this userland port. `gl_test` exercises GEM + submit + 0x7f, not the IOSurface path. |
 | a Mac/iOS SDK on this Linux box | build | `build-mesa.sh`/`build.sh` are written but cannot run here. |
@@ -212,14 +212,18 @@ IOSurface→window-server, not DRM.
    `HakiosGPU: submission N: … command buffers`, `HakiosGPU: N submissions in …`,
    and `adreno:`/`HakiosGPU: service published`.
 
-**M1 (window server).** Port `eagl.c` + `ca_probe.c` (and `mkeagl.py` already
-here), build `libhakios.gl.dylib`, install it under the name CoreAnimation
-loads, verify `hakios-gl:` lines and a CoreAnimation frame drawn into an
-IOSurface (0x7e reuse should show `surfaces`/`given_again` in the kernel stats).
-This is the milestone that proves the real presentation path.
-
-**M2 (applications).** The `app_*` half of `eagl.c` (CAEAGLLayer → IOSurface
-ring, `OSMesaHakiosCopy`), then a stock GL app.
+**M1 (window server) and M2 (applications), done in `eagl/`.** `eagl.c`,
+`gl_osmesa.c`, `ca_probe.c` and the K40 `hakios.gl.h` are ported verbatim
+(`eagl/PORT-NOTES.md` has the mapping); `build-eagl.sh` makes
+`libhakios.gl.dylib` and `eagl_test`. The library keeps both roles: the
+CoreAnimation methods when it is inside backboardd, the `app_*` methods
+(CAEAGLLayer → IOSurface ring, `presentRenderbuffer:`) in any other process.
+This port adds one hook the reference does not have: with `EAGL_SHOW_PANEL`
+set, `presentRenderbuffer:` also copies the frame to the panel through
+HakiosGPU `0x7f` (`MiniIOMobileFramebufferShow`), which is how `eagl_test`
+shows its picture from a shell. Injecting the library into backboardd
+(the reference's `inject.c` + `kern.exec_inject`) and a stock GL app are the
+next steps.
 
 **M3 (optional).** AIR/Metal only if wanted; a separate project.
 

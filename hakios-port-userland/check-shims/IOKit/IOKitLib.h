@@ -17,6 +17,7 @@ typedef uint64_t mach_vm_address_t;
 typedef uint64_t mach_vm_size_t;
 
 #define KERN_SUCCESS            0
+#define kIOMasterPortDefault    0u
 #define kIOReturnSuccess        0
 #define kIOReturnNoMemory       0x2d0
 #define kIOReturnBadArgument    0x2c0

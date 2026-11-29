@@ -201,6 +201,16 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
           cp out/gl_test out/libOSMesa.8.dylib out/exported-gl.txt "$GITHUB_WORKSPACE/artifacts/"
 
+      - name: Build libhakios.gl.dylib and eagl_test from the checked-out sources
+        working-directory: hakios-port-userland
+        run: |
+          set -o pipefail
+          # The reference EAGL library (eagl/, see eagl/PORT-NOTES.md) and the
+          # shell-run CAEAGLLayer client. Compiled every run for the same
+          # reason as gl_test: the sources are not in the Mesa cache key.
+          CLANG=$(xcrun --find clang) ./build-eagl.sh
+          cp out/libhakios.gl.dylib out/eagl_test "$GITHUB_WORKSPACE/artifacts/"
+
       - name: Build gpucheck-cli (ios-gpu-check tests, off screen)
         working-directory: hakios-port-userland
         run: |
@@ -252,6 +262,8 @@ jobs:
             hakios-port-usb/userland/src/usbsh.c \
             hakios-port-usb/userland/src/usbmux.c \
             hakios-port-userland/userland/gl_test.c \
+            hakios-port-userland/eagl/eagl.c \
+            hakios-port-userland/eagl/eagl_test.c \
             hakios-port-userland/tools/gpu-check/gpucheck-cli.c
 
       - uses: actions/upload-artifact@v4

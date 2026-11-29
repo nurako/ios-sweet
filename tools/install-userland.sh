@@ -1,11 +1,12 @@
 #!/bin/sh
-# Install the built iOS userland (Mesa, gl_test, usbmux, usbsh) into the iOS
-# root image, then rebuild the sparse userdata image. Run as root:
+# Install the built iOS userland (Mesa, libhakios.gl, gl_test, eagl_test, usbmux,
+# usbsh) into the iOS root image, then rebuild the sparse userdata image. Run as root:
 #
 #   sudo tools/install-userland.sh <artifact-dir>
 #
 # <artifact-dir> is what the `userland` GitHub workflow uploads (libOSMesa.8.dylib,
-# gl_test, usbmux, usbsh). The image path and the sparse output can be overridden:
+# libhakios.gl.dylib, gl_test, eagl_test, usbmux, usbsh). The image path and the
+# sparse output can be overridden:
 #
 #   IMG=ios-root/ios16-root-alioth.img SIMG=ios-root/ios16-root-alioth.simg \
 #       sudo tools/install-userland.sh /tmp/artifacts
@@ -47,10 +48,10 @@ rm -f "$mnt/.sweet-write-test"
 
 echo "== install files"
 mkdir -p "$mnt/usr/local/lib" "$mnt/usr/local/bin"
-for f in libOSMesa.8.dylib; do
+for f in libOSMesa.8.dylib libhakios.gl.dylib; do
 	[ -f "$art/$f" ] && cp -f "$art/$f" "$mnt/usr/local/lib/$f" && echo "  /usr/local/lib/$f"
 done
-for f in gl_test usbmux usbsh; do
+for f in gl_test eagl_test usbmux usbsh; do
 	[ -f "$art/$f" ] && cp -f "$art/$f" "$mnt/usr/local/bin/$f" && chmod 755 "$mnt/usr/local/bin/$f" && echo "  /usr/local/bin/$f"
 done
 
@@ -67,9 +68,9 @@ if [ -d "$mnt/System/Library/LaunchDaemons" ] && [ -d "$jobs" ]; then
 		chmod 644 "$mnt/System/Library/LaunchDaemons/$j"
 		echo "  /System/Library/LaunchDaemons/$j"
 	done
-	# gl_test wants libOSMesa from /usr/local/lib even without a login session
+	# gl_test and eagl_test want libOSMesa/libhakios.gl from /usr/local/lib even without a login session
 	if [ -x "$mnt/usr/local/bin/gl_test" ] && [ -d "$mnt/usr/local/lib" ]; then
-		for f in "$mnt"/usr/local/lib/libOSMesa*.dylib; do
+		for f in "$mnt"/usr/local/lib/libOSMesa*.dylib "$mnt"/usr/local/lib/libhakios.gl.dylib; do
 			[ -f "$f" ] || continue
 			install_name_tool -id /usr/local/lib/$(basename "$f") "$f" 2>/dev/null || true
 		done

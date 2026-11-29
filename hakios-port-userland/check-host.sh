@@ -22,6 +22,14 @@ echo 'check-host.sh: gl_test.c syntax OK (uint64_t format warnings are Linux-onl
 "$CC" -fsyntax-only -Wall -Wextra -I check-shims userland/gl_osmesa.c
 echo 'check-host.sh: gl_osmesa.c syntax OK'
 
+"$CC" -fsyntax-only -Wall -Wextra -I check-shims eagl/hakios_show.c
+echo 'check-host.sh: eagl/hakios_show.c syntax OK'
+
+# The ObjC casts of objc_msgSend are the SDK's own pattern; host clang 23 warns
+# about them (-Wcast-function-type-mismatch), the iOS compiler does not.
+"$CC" -fsyntax-only -Wall -Wextra -Wno-cast-function-type-mismatch -I check-shims eagl/eagl_test.c
+echo 'check-host.sh: eagl/eagl_test.c syntax OK (eagl/eagl.c needs the iPhoneOS SDK)'
+
 for s in *.sh; do bash -n "$s"; done
 echo 'check-host.sh: shell syntax OK'
 
