@@ -3825,6 +3825,17 @@ gpu_chip_id(void)
 #define CP_IB1_REM_SIZE         GPU_WORD(0x092a)
 #define CP_IB2_BASE             GPU_WORD(0x092b)
 #define CP_IB2_REM_SIZE         GPU_WORD(0x092d)
+#define CP_IB2_DWORDS           GPU_WORD(0x0944)       /* (a6xx.xml.h; CP_IB1_DWORDS is 0x0943) */
+/*
+ * The queue counters an A6xx has (a6xx.xml.h 0x0939-0x094d). CP_MEQ_AVAIL (0x1d9), CP_CSQ_AVAIL (0x1d7) and
+ * CP_STAT are the a3xx/a5xx register map; on an A6xx the same state is CP_ROQ_AVAIL_RB/IB1/IB2/MRB (REM in bits
+ * 16-31, "dwords still in the queue incl the one being consumed") and the CP_ROQ_*_STATUS read/write pointers
+ * (0x0939+). Reading the a5xx offsets here would be a read of an undecoded CP address, so the A6xx ones are used.
+ */
+#define CP_ROQ_AVAIL_RB         GPU_WORD(0x0948)
+#define CP_ROQ_AVAIL_IB2        GPU_WORD(0x094a)
+#define CP_ROQ_AVAIL_MRB        GPU_WORD(0x094c)
+#define CP_ROQ_IB1_STATUS       GPU_WORD(0x093a)       /* (RPTR 0-9, WPTR 16-25) */
 #define CP_INDIRECT_BUFFER      0x3f
 #define EVENT_INVALIDATE_DEPTH  0x18
 #define EVENT_INVALIDATE_COLOR  0x19
@@ -5910,6 +5921,55 @@ gpu_park_retry(uint32_t fence)
 }
 
 /*
+ * Whether the submission's completion packet really is the last thing in the ring, and where the CP's queues stand.
+ * A submission that consumed its IB (`rem 0`) but left the fence word alone is one of two things: the ring's tail was
+ * never written where the CP looks (the write is the bug), or it was, and the CP has not executed it (the CP is the
+ * bug). The tail is 8 dwords ending at `ring_at`; the fence event is `46/4/<CACHE_FLUSH_TS|IRQ>/<scratch+0x40>/0/
+ * <fence>`, five words, so it must start exactly 5 words before the end. Called from hakios_gpu_stall() (printed
+ * always, as the rest of the stall decoding).
+ */
+static void
+ring_tail_say(uint32_t fence)
+{
+	uint32_t tail[8], from = (ring_at + RING_WORDS - 8) % RING_WORDS;
+	int found = -1;
+	bool at_tail = false;
+
+	for (uint32_t k = 0; k < 8; k++) {
+		tail[k] = ((const uint32_t *)core_ring.memory)[(from + k) % RING_WORDS];
+		if ((tail[k] >> 28) == 7 && ((tail[k] >> 16) & 0x7f) == 0x46 && (tail[k] & 0x3fff) == 4 &&
+		    k + 4 < 8 && tail[k + 2] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && tail[k + 3] == 0 &&
+		    tail[k + 4] == fence) {
+			found = k;
+			at_tail = k + 4 == 7;
+		}
+	}
+	printf("adreno: STALL: ring tail %u..%u:", from, ring_at);
+	for (uint32_t k = 0; k < 8; k++) {
+		printf(" %08x", tail[k]);
+	}
+	printf("\n");
+	if (found >= 0) {
+		printf("adreno: STALL: the fence event for submission %u is %s (%u word(s) after it); %s\n", fence,
+		    at_tail ? "the LAST packet in the ring" : "in the ring but NOT at its end",
+		    at_tail ? 0 : (uint32_t)(7 - (found + 4)),
+		    at_tail ? "the ring write is right: the CP is not executing the tail" :
+		    "THE RING WRITE IS THE BUG: words after the fence event");
+	} else {
+		printf("adreno: STALL: the fence event for submission %u is NOT in the last 8 ring dwords: THE RING WRITE IS "
+		    "THE BUG (or ring_at is not where this submission ends)\n", fence);
+	}
+	printf("adreno: STALL: CP queues (A6xx map): IB1 dwords %u rem %u; IB2 base %#llx dwords %u rem %u; ROQ avail "
+	    "RB %u IB1 %u IB2 %u MRB %u (in dwords); IB1 read/write %u/%u; MEQ/CSQ/STAT are a3xx/a5xx names, no A6xx "
+	    "register\n", rd(gpu.base + CP_IB1_DWORDS), rd(gpu.base + CP_IB1_REM_SIZE),
+	    (unsigned long long)((uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE)),
+	    rd(gpu.base + CP_IB2_DWORDS), rd(gpu.base + CP_IB2_REM_SIZE),
+	    rd(gpu.base + CP_ROQ_AVAIL_RB) >> 16, rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16,
+	    rd(gpu.base + CP_ROQ_AVAIL_IB2) >> 16, rd(gpu.base + CP_ROQ_AVAIL_MRB) >> 16,
+	    rd(gpu.base + CP_ROQ_IB1_STATUS) & 0x3ff, rd(gpu.base + CP_ROQ_IB1_STATUS) >> 16 & 0x3ff);
+}
+
+/*
  * A submission that has not come back, reported once per fence and WITHOUT adreno_loud (the fault lines): the word, the
  * CP's pointers, and then the translation state of every page the CP must have fetched. Called by gpuWait() when its
  * patience runs out.
@@ -5936,6 +5996,8 @@ hakios_gpu_stall(uint32_t fence)
 	    (unsigned long long)hakios_gpu_ib_base(), rd(gpu.base + CP_IB1_DWORDS), rd(gpu.base + CP_IB1_REM_SIZE),
 	    rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16, rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_INTERRUPT_STATUS),
 	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_PROTECT_STATUS));
+	/* (the completion packet at the ring's tail, and the queues; always, as the rest of the stall decoding) */
+	ring_tail_say(fence);
 	cp_translation_dump("a stalled submission", cp_ib_address, cp_ib_words, cp_ib_count);
 	/* (file:line of the dwords: the parked IB against the last one that completed; loud) */
 	hakios_gpu_ib_compare(fence);

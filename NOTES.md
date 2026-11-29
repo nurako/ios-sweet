@@ -114,6 +114,31 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-11-29 (gpu2) - GPU: the chunk experiment (`gpu_ib_chunks=1`) and the ring-tail decode
+
+The clean-every-BO build still parks, sometimes after exactly 256 dwords (1 KiB, one CP IB prefetch) and sometimes
+after the whole IB (`rem 0`) with the fence word untouched. Two experiments, both one boot arg or one line:
+
+1. **`gpu_ib_chunks=1`** (`chunkIb()` in `submit()`, before the driver): each client IB is handed over as N
+   `CP_INDIRECT_BUFFER` packets of at most 256 dwords, **cut on PM4 packet boundaries** (so each chunk is a valid
+   command buffer; a single packet longer than 1 KiB is its own chunk). Bound 64 chunks; if it does not fit, the
+   whole IB is used and the line says so. Loud, once: `adreno: loud: submission N: M chunk(s) of <=256 dwords
+   (K command buffer(s), largest L dwords)`. If the 256-dword stop is the CP failing to fetch beyond one chunk, the
+   chunked form all completes; if the first chunk parks too, chunking is not the cause. The retry resubmits the same
+   (already chunked) list.
+2. **Ring-tail decode at a stall** (`ring_tail_say()`, always printed with the other stall lines): the last 8 ring
+   dwords and whether the completion packet (`46/4/<event>/<scratch+0x40>/0/<fence>`) is the last thing in the ring,
+   with the verdict `the ring write is right: the CP is not executing the tail` or `THE RING WRITE IS THE BUG`;
+   then the CP's queues: `CP_IB1_DWORDS`, `CP_IB1_REM_SIZE`, `CP_IB2_BASE/DWORDS/REM_SIZE`, `CP_ROQ_AVAIL_RB/IB1/
+   IB2/MRB` (REM bits 16-31) and `CP_ROQ_IB1_STATUS` (RPTR/WPTR). `CP_MEQ_AVAIL`/`CP_CSQ_AVAIL`/`CP_STAT` are the
+   a3xx/a5xx register map (0x1d7/0x1d9); on an A6xx the same state is the ROQ/CSQ status registers printed, and the
+   line says so rather than reading an undecoded CP address.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1 gpu_wc=0 gpu_ib_chunks=1`, then `gl_test`. Look for the chunk line, then either `fence 1 DONE`
+(all chunks ran: the large IB's later fetches were the problem) or the STALL's `ring tail` + `the fence event ...
+the LAST packet in the ring` (the CP is not executing the tail) / `NOT at its end` (the ring write is the bug).
+
 ## 2026-11-29 (gpu2) - GPU: every client BO cleaned and checked before the ring; an invalidate after the IBs
 
 The reset-and-retry build measured on the phone: `the retry parked too (fence 2, word 0, IB1 0x20468000 rem 1288)`,

@@ -860,3 +860,23 @@ Measured: the reset-and-retry build parks again at the same IB (`rem 1288`), CP 
 Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
 gpu_rptr_shadow=1 gpu_wc=0`. The answer to "is a BO short or stale" is `0 with an unmapped page, 0 IB(s) past a
 buffer's end` with the MiB cleaned; anything else names the buffer/page or the IB offset.
+
+## 26. 2026-11-29: the chunk experiment and the ring-tail decode
+
+Measured: parks at `rem 1480` of 1736 (256 dwords in) or at `rem 0` (whole IB) with the fence word 0. Two
+experiments:
+
+- `gpu_ib_chunks=1` (`chunkIb()` in `submit()`, bound 64): the IB as N `CP_INDIRECT_BUFFER` packets of <=256
+  dwords, cut on PM4 packet boundaries (each chunk is a valid command buffer; a packet >1 KiB is its own
+  chunk). Loud: `adreno: loud: submission N: M chunk(s) of <=256 dwords (K command buffer(s), largest L
+  dwords)`. All chunks complete -> the large IB's later 1 KiB fetches were the problem; the first chunk parks
+  -> chunking is not the cause. The record/reset-retry path resubmits the chunk list.
+- `ring_tail_say()` (stall decoding, always): the last 8 ring dwords, whether the completion packet
+  `46/4/…/<scratch+0x40>/0/<fence>` is the last thing (verdict: `the ring write is right: the CP is not
+  executing the tail` / `THE RING WRITE IS THE BUG`), then `CP_IB1_DWORDS/REM_SIZE`,
+  `CP_IB2_BASE/DWORDS/REM_SIZE`, `CP_ROQ_AVAIL_RB/IB1/IB2/MRB` (REM 16-31) and `CP_ROQ_IB1_STATUS`
+  (RPTR/WPTR). `CP_MEQ_AVAIL`/`CP_CSQ_AVAIL`/`CP_STAT` are a3xx/a5xx offsets (0x1d7/0x1d9); on A6xx the same
+  state is the ROQ/CSQ registers printed, and the line says so instead of reading an undecoded CP address.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1 gpu_wc=0 gpu_ib_chunks=1`.

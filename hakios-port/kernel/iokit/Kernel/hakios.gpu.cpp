@@ -221,6 +221,8 @@ struct hakios_show {
 static TUNABLE(uint32_t, gGPULoud, "adreno_loud", 0);
 /* boot-arg gpu_wc=0: client buffers are not write-combined (the reference's native_adreno_wc_enabled=0) */
 static TUNABLE(uint32_t, gGPUWC, "gpu_wc", 1);
+/* boot-arg gpu_ib_chunks=1: a client IB is handed over as 1 KiB-sized CP_INDIRECT_BUFFER chunks (the chunk experiment) */
+static TUNABLE(uint32_t, gGPUChunks, "gpu_ib_chunks", 0);
 #define GPU_LOUD(...) do { if (gGPULoud) { IOLog(__VA_ARGS__); } } while (0)
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
@@ -1457,6 +1459,69 @@ HakiosGPUUserClient::cleanForSubmit(void * space, const uint64_t * addresses, co
 	}
 }
 
+/*
+ * One client IB as chunks of at most `max` dwords (a 1 KiB CP fetch), each starting on a PM4 packet boundary so every
+ * chunk is a valid command buffer on its own. A packet longer than the target is a chunk by itself. Returns how many
+ * dwords were covered (the caller falls back to the whole IB if that is not all of them).
+ */
+static uint32_t
+chunkIb(struct gpu_buffer * host, uint64_t address, uint32_t dwords, uint64_t * xa, uint32_t * xw, uint32_t * n,
+    uint32_t maxChunks, uint32_t * largest)
+{
+	const uint32_t * ib = host != NULL && host->kernel != NULL ?
+	    (const uint32_t *)(host->kernel + (address - host->address)) : NULL;
+	uint32_t start = 0;
+
+	if (dwords == 0) {
+		return 0;
+	}
+	if (ib == NULL) {
+		if (*n < maxChunks) {
+			xa[*n] = address;
+			xw[*n] = dwords;
+			(*n)++;
+		}
+		return dwords;
+	}
+	while (start < dwords) {
+		uint32_t pc = start, end = start;
+
+		if (*n == maxChunks) {
+			break;                  /* (the caller sees start < dwords and uses the whole IB) */
+		}
+		while (pc < dwords) {
+			uint32_t hdr = ib[pc], size;
+
+			if ((hdr >> 28) == 7) {
+				size = (hdr & 0x3fff) + 1;
+			} else if ((hdr >> 28) == 4) {
+				size = (hdr & 0x7f) + 1;
+			} else {
+				size = 1;
+			}
+			if (size > dwords - pc) {
+				size = dwords - pc;     /* (a truncated last packet: take what is there) */
+			}
+			if (end != start && pc + size > start + 256) {
+				break;                  /* (the 1 KiB target; whole packets only) */
+			}
+			pc += size;
+			end = pc;
+		}
+		if (end == start) {
+			end = MIN(start + 256, dwords); /* (one packet longer than the target) */
+		}
+		xa[*n] = address + (uint64_t) start * 4;
+		xw[*n] = end - start;
+		if (end - start > *largest) {
+			*largest = end - start;
+		}
+		(*n)++;
+		start = end;
+	}
+	return start;
+}
+
 struct gpu_buffer *
 HakiosGPUUserClient::buffer(uint32_t handle)
 {
@@ -2190,13 +2255,46 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	{
 		uint32_t cCleaned = 0, cUnmapped = 0, cShort = 0;
 		uint64_t cBytes = 0;
+		const uint64_t * useAddr = addresses;
+		const uint32_t * useWords = words;
+		uint32_t useCount = count, chunks = 0, largest = 0;
+		bool chunked = false;
 
 		/* (every live buffer of this client, not only the ones this submission names) */
 		cleanForSubmit(fSpace, addresses, words, count, &cCleaned, &cBytes, &cUnmapped, &cShort);
-		request->fence = hakios_gpu_submit_in(fSpace, addresses, words, count);
+		if (gGPUChunks != 0 && count != 0) {
+			/*
+			 * gpu_ib_chunks=1 (the chunk experiment): the same command buffers as N CP_INDIRECT_BUFFER packets of at
+			 * most 256 dwords each, cut on PM4 packet boundaries. If a slice of the CP's 1 KiB fetch is what parks
+			 * the front end, these all run; if the first one parks too, chunking is not the cause.
+			 */
+			static uint64_t xAddr[64];        /* (the experiment's bound) */
+			static uint32_t xWords[64];
+			bool whole = true;
+
+			for (uint32_t i = 0; i < count && whole; i++) {
+				struct gpu_buffer * host = bufferFor(addresses[i]);
+				uint32_t before = chunks;
+
+				whole = chunkIb(host, addresses[i], words[i], xAddr, xWords, &chunks, 64,
+				    &largest) == words[i] && chunks != before;
+			}
+			if (whole && chunks != 0) {
+				useAddr = xAddr;
+				useWords = xWords;
+				useCount = chunks;
+				chunked = true;
+			}
+		}
+		request->fence = hakios_gpu_submit_in(fSpace, useAddr, useWords, useCount);
 		GPU_LOUD("HakiosGPU: loud: submission %u: cleaned %u buffers (%llu KiB) and invalidated them before the ring; "
 		    "%u with an unmapped page, %u IB(s) past a buffer's end\n", request->fence, cCleaned,
 		    (unsigned long long)(cBytes >> 10), cUnmapped, cShort);
+		if (gGPUChunks != 0) {
+			IOLog("adreno: loud: submission %u: %u chunk(s) of <=256 dwords (%u command buffer(s), largest %u "
+			    "dwords)%s\n", request->fence, useCount, count, largest,
+			    chunked ? "" : ": NOT chunked (would not fit 64)");
+		}
 	}
 	for (uint32_t k = 0; k < histAdded; k++) {
 		gIbHistory[(histFirst + k) % IB_HISTORY].fence = request->fence;
