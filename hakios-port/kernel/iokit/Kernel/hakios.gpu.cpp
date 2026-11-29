@@ -2688,7 +2688,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			ret = kIOReturnBadArgument;
 			break;
 		}
-		waitFence = b->fence;           /* (0: never submitted, therefore done -- not the world's last fence) */
+		/*
+		 * A buffer that has never been submitted has fence 0, which the primitive
+		 * reports as done -- so a read of a surface whose draw has not completed
+		 * would return at once (the "0 ms glFinish, zeros" we measured). The
+		 * reference waits on the last submission the GPU was given
+		 * (hakios_gpu_last()) in exactly this case; so do we.
+		 */
+		waitFence = b->fence != 0 ? b->fence : hakios_gpu_last();
 		if (!gpuWait(waitFence, patience)) {
 			/* (a blocking prep that timed out is ETIMEDOUT, as Linux's msm; only NOSYNC says EBUSY) */
 			ret = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? kIOReturnBusy : kIOReturnTimeout;

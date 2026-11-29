@@ -7747,10 +7747,10 @@ index 0000000..35b00e6
 +#endif /* _IOKIT_MINIIOSURFACE_H */
 diff --git a/iokit/Kernel/hakios.gpu.cpp b/iokit/Kernel/hakios.gpu.cpp
 new file mode 100644
-index 0000000..eddf320
+index 0000000..9d0e109
 --- /dev/null
 +++ b/iokit/Kernel/hakios.gpu.cpp
-@@ -0,0 +1,2809 @@
+@@ -0,0 +1,2816 @@
 +/*
 + * HakiosGPU: the phone's Adreno for programs to draw with.
 + *
@@ -10441,7 +10441,14 @@ index 0000000..eddf320
 +			ret = kIOReturnBadArgument;
 +			break;
 +		}
-+		waitFence = b->fence;           /* (0: never submitted, therefore done -- not the world's last fence) */
++		/*
++		 * A buffer that has never been submitted has fence 0, which the primitive
++		 * reports as done -- so a read of a surface whose draw has not completed
++		 * would return at once (the "0 ms glFinish, zeros" we measured). The
++		 * reference waits on the last submission the GPU was given
++		 * (hakios_gpu_last()) in exactly this case; so do we.
++		 */
++		waitFence = b->fence != 0 ? b->fence : hakios_gpu_last();
 +		if (!gpuWait(waitFence, patience)) {
 +			/* (a blocking prep that timed out is ETIMEDOUT, as Linux's msm; only NOSYNC says EBUSY) */
 +			ret = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? kIOReturnBusy : kIOReturnTimeout;

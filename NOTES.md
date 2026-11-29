@@ -1,4 +1,18 @@
 
+## 2026-11-30 - GPU: reference plumbing diff (research only, no boot)
+
+- Read `xiongnemo/hakios-alioth` @ `alioth` `35bd9fa` (read-only clone at `/tmp/opencode/ref-plumbing`)
+  against our `hakios.adreno.c` / `hakios.gpu.cpp`; wrote `docs/reference-gpu-plumbing.md`
+  (table with file:line + quotes, packet-order block, 6 ranked changes).
+- Answers: (1) fence 0 **is** "done" at the primitive (`done(0)` true, `WAIT_FENCE 0` succeeds), but a
+  real submission never gets 0 (counter skips 0; failed submit → `kIOReturnTimeout`) and the reference's
+  CPU_PREP waits `hakios_gpu_last()`, not `b->fence` — ours waits `b->fence`, so an unsubmitted BO is
+  "done" in 0 us. (2) On a cold/warm start the reference never trusts the block: step 4 calls
+  `stale_stop()` (GMU CM3 reset, GX off, RPMh asleep, all SMMU contexts off, CX collapse) and refuses
+  if CX is off but GX is on; we have that code verbatim, so the warm-boot question is which branch runs.
+- Top-ranked change: `hakios.gpu.cpp:2691` `waitFence = b->fence` → `hakios_gpu_last()`. Next: drop the
+  post-IB `CACHE_INVALIDATE` (`hakios.adreno.c:5506-5507`), restore `|| gGPUReported` in `gpuWait`.
+
 ## 2026-11-28 (night) - GPU: the first submission of a boot draws; later submissions stall
 
 - Measured truth: per-client SMMU space plus a correctly encoded `CP_SMMU_TABLE_UPDATE`
