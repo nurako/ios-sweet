@@ -38,7 +38,7 @@ open_service(void)
 		return gConnection != 0;
 	}
 	gOpened = 1;
-	service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("HakiosGPU"));
+	service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
 	if (service == 0) {
 		fprintf(stderr, "hakios-show: no HakiosGPU service (is the GPU up: gpu=1 adreno_keep=1?)\n");
 		return 0;
