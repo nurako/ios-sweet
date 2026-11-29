@@ -156,7 +156,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: hakios-port-userland/build
-          key: mesa-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
+          key: mesa-bison1-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
 
       - name: Restore the built libOSMesa.8.dylib
         # Only the dylib and the files build-mesa.sh derives from the same
@@ -170,11 +170,15 @@ jobs:
             hakios-port-userland/out/exported-gl.txt
             hakios-port-userland/out/gl.xml
             hakios-port-userland/out/built-from
-          key: mesa-out-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
+          key: mesa-out-bison1-${{ env.MESA_TOOLCHAIN }}-${{ hashFiles('hakios-port-userland/mesa/patches/*.patch') }}-${{ hashFiles('hakios-port-userland/build-mesa.sh', 'hakios-port-userland/hakios-drm/**') }}
 
       - name: Build Mesa only when the cached dylib is stale
         id: mesa-build
         working-directory: hakios-port-userland
+        env:
+          # macOS's /usr/bin/bison is 2.3 and cannot parse ir3_parser.y (%code).
+          # Keep it in front for the whole step, so meson records this one.
+          PATH: /opt/homebrew/opt/bison/bin:/usr/local/opt/bison/bin:${{ env.PATH }}
         run: |
           set -o pipefail
           # build-mesa.sh writes this exact digest into out/built-from, from
