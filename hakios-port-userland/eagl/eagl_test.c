@@ -13,7 +13,8 @@
  *     EAGL_SHOW_PANEL set, below) has the kernel copy it to the panel through
  *     MiniIOMobileFramebufferShow (HakiosGPU 0x7f).
  *
- *   eagl_test [SECONDS]        keep presenting for so long (default 6, ~62 a second)
+ *   eagl_test [SECONDS] [FPS]  keep presenting for so long (default 6), at most FPS a second
+ *                              (default 62; 60/30 make the test independent of the panel rate)
  *
  * Environment:
  *   EAGL_SHOW_PANEL=1          present also copies the frame to the panel (0x7f). Set here
@@ -258,6 +259,8 @@ main(int argc, char **argv)
 {
 	const char *library = getenv("HAKIOS_GL") != NULL ? getenv("HAKIOS_GL") : "/usr/local/lib/libhakios.gl.dylib";
 	unsigned seconds = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 6;
+	unsigned fps = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 62;
+	unsigned pause_us;
 	id contextClass, layerClass, layer, parent, context;
 	CGRect bounds = { { 0, 0 }, { 360, 800 } };        /* 1080 x 2400 at scale 3, the panel */
 	GLuint renderbuffer = 0, framebuffer = 0, program;
@@ -268,7 +271,11 @@ main(int argc, char **argv)
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
-	printf("eagl_test: start (pid %d); %u seconds\n", (int)getpid(), seconds);
+	if (fps == 0) {
+		fps = 62;
+	}
+	pause_us = 1000000u / fps;
+	printf("eagl_test: start (pid %d); %u seconds at %u fps\n", (int)getpid(), seconds, fps);
 	if (getenv("EAGL_SHOW_PANEL") == NULL) {
 		setenv("EAGL_SHOW_PANEL", "1", 1);
 	}
@@ -354,7 +361,7 @@ main(int argc, char **argv)
 	program = make_program();
 	glUseProgram(program);
 	offset = glGetUniformLocation(program, "u_offset");
-	frames = seconds * 62;
+	frames = seconds * fps;
 	if (frames < 1) {
 		frames = 1;
 	}
@@ -392,7 +399,7 @@ main(int argc, char **argv)
 			    (unsigned long long)(now_ms() - drew), shown ? "YES" : "NO", pixel[0], pixel[1], pixel[2],
 			    pixel[3], glGetError());
 		}
-		usleep(10000);
+		usleep(pause_us);
 	}
 	printf("eagl_test: done: %u frames, %u presented in %llu ms; %s\n", frames, presented,
 	    (unsigned long long)(now_ms() - began),
