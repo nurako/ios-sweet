@@ -2829,7 +2829,7 @@ ring_send(void)
 	}
 	if (retries != 0) {
 		dropped_kicks++;
-		if (adreno_loud || dropped_kicks <= 3) {
+		if (dropped_kicks <= 3) {          /* (adreno_loud is declared further down the file) */
 			printf("adreno: gpu: the AHB fence dropped the write pointer (WPTR %u): %u rewrite(s), %u such "
 			    "submissions so far, fence status %#x\n", ring_at, retries, dropped_kicks,
 			    rd(gmu.base + GMU_AHB_FENCE_STATUS));
