@@ -974,6 +974,7 @@ static struct block gmu = { "gmu", 0x03d6a000, 0x34000 };
 #define GMU_AO_GPU_CX_BUSY_STATUS GMU_WORD(0x930c)
 #define GMU_AHB_FENCE_STATUS    GMU_WORD(0x9313)
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)   /* (Linux a6xx_gmu.xml.h; write 7: all of it cleared) */
+#define GMU_AHB_FENCE_DROPPED   0x3u                    /* (fence_status_check: the write was dropped) */
 
 /*
  * dt: qcom,kgsl-3d0 "kgsl_3d0_reg_memory" at 0x3d00000 is the 3D core, and without power (the GMU
@@ -2803,6 +2804,16 @@ ring_register(uint32_t number, uint32_t value)
 static void
 ring_send(void)
 {
+	/*
+	 * GMU_AHB_FENCE_STATUS bit 0/1: the AHB fence DROPPED the write pointer write
+	 * (a6xx_gmu's fence_status_check). A kick that is dropped leaves the submission
+	 * in the ring and the command processor none the wiser: no fault, no interrupt,
+	 * no fence. The Pixel 3 A630 port counts these and writes WPTR again
+	 * (xnu/patches/0153, "WPTR writes the AHB fence dropped"); so do we.
+	 */
+	static uint32_t dropped_kicks;
+	uint32_t retries = 0;
+
 	if (ring_at >= ring_sent) {
 		to_memory(core_ring.memory + 4 * ring_sent, 4 * (ring_at - ring_sent));
 	} else {
@@ -2810,7 +2821,20 @@ ring_send(void)
 		to_memory(core_ring.memory, 4 * ring_at);
 	}
 	ring_sent = ring_at;
-	wr(gpu.base + CP_RB_WPTR, ring_at);      /* (the reference's kick: no barrier and no second write) */
+	wr(gpu.base + CP_RB_WPTR, ring_at);
+	while ((rd(gmu.base + GMU_AHB_FENCE_STATUS) & GMU_AHB_FENCE_DROPPED) && retries < 3) {
+		sleep_us(10);
+		wr(gpu.base + CP_RB_WPTR, ring_at);
+		retries++;
+	}
+	if (retries != 0) {
+		dropped_kicks++;
+		if (adreno_loud || dropped_kicks <= 3) {
+			printf("adreno: gpu: the AHB fence dropped the write pointer (WPTR %u): %u rewrite(s), %u such "
+			    "submissions so far, fence status %#x\n", ring_at, retries, dropped_kicks,
+			    rd(gmu.base + GMU_AHB_FENCE_STATUS));
+		}
+	}
 }
 
 /* Let the 3D core have what is in the ring, and wait until it has taken all of it and rests. */
@@ -5884,6 +5908,8 @@ hakios_gpu_report(const char *why)
 	    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), cp_rptr(), ring_at,
 	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), rd(gpu.base + CP_HW_FAULT),
 	    rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS));
+	printf("adreno: gpu:   GMU AHB fence status %#x (bit 0/1 set: the last write pointer write was dropped)\n",
+	    rd(gmu.base + GMU_AHB_FENCE_STATUS));
 	printf("adreno: gpu:   in the first command buffer at %#llx, %u dwords, %u to go (ROQ %u); in the second at %#llx, %u to go\n",
 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_DWORDS),
 	    rd(gpu.base + CP_IB1_REM_SIZE), rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16,
