@@ -128,6 +128,35 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-12-04 (gpu2) - GPU: the park recovery is ios-apollo's in-place soft reset, and an always-on watchdog
+
+ios-apollo (EmirCakir7, xnu `0163`/`0174`) met this exact park on this same GPU: boot 110, eight hangs, each
+`cp fault 0, int 0`, IB1 `rem 0` or frozen, each recovered in **2 ms** by an in-place soft reset, no power cycle.
+
+Ported as `gpu_soft_reset_inplace(why)` in `hakios-port/kernel/bsd/dev/hakios.adreno.c`, in apollo's order:
+`CP_SQE_CNTL = 0`; `RBBM_SW_RESET_CMD` (0x0043) `= 1`, 100 us, `= 0`, 100 us; clear the SMMU context's `SMMU_CB_FSR`
+(write the bits read back, as they do; our one context serves every client -- clients are ASIDs in it); the whole
+core register block again (`core_hw_regs()`, extracted from `step_core_start()` so both use one copy); CP bases to
+ring/SQE, `CP_RB_CNTL`, `CP_SQE_CNTL = 1`, 2 ms; `CP_ME_INIT` {0x2f, 3, 0x20000000, 0,0,0,0,0} and
+`CP_SET_SECURE_MODE 0` at ring word 0; `CP_RB_WPTR = 11`; poll `CP_RB_RPTR == 11` and `RBBM_STATUS` idle for 2 s;
+on success `ring_at = ring_sent = 11` and the fence word := the last submission (**everything before counts as
+done**, so blocked waiters retire), one line:
+`adreno: gpu: in-place soft reset after submission N (why): back in K ms, reset R (SMMU FSR was 0x..., no power
+cycle); submissions up to N count as done`.
+
+Called **first** from `gpu_park_retry()` (a client submission that parked with no fault) and from
+`hakios_gpu_recover()` (the watch); the full GMU/GX power cycle is only the fallback. Three soft resets within a
+minute and the GPU is declared dead (`hakios_gpu_ready()` false, clients get errors).
+
+The watchdog (apollo `0174`) is `hakios_gpu_watchdog()`: every 250 ms from HakiosGPU's watch thread, a submission
+whose fence has not moved for 5 s, `CP_HW_FAULT == 0` and `CP_INTERRUPT_STATUS == 0`, is reset in place. The watch
+thread is now armed by default; `gpu_recover=0` turns the watchdog and every recovery off for an A/B boot.
+
+Boot to prove it: `adreno=22 adreno_keep=1 adreno_loud=1`, then `gl_test` twice; look for
+`adreno: gpu: in-place soft reset after submission N (...): back in K ms` and
+`adreno: gpu: ... the retry drew (fence M, ... re-emitted, ...)`, or
+`adreno: gpu: watchdog: submission N not done after 5 s (word W, CP fault 0, int 0)`.
+
 ## 2026-11-29 (gpu2) - GPU: the chunk path's ring write is right; the tail check and the retry were not
 
 The phone's log (`submission 1: 8 chunk(s)`, `submission 2: 1 chunk(s)`, `ring_at 223`, `IB1 ... dwords 256 rem 63`)
