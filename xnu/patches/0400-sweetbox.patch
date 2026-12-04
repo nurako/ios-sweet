@@ -223,7 +223,7 @@ index 0000000..571cc0f
 +		kmem_free(kernel_map, kva, BOX_BYTES);
 +		return NULL;
 +	}
-+	if (h->state != BOX_STATE_PENDING) {
++	if (h->state == BOX_STATE_FAILED) {          /* (test: a state-1 mailbox is applied again) */
 +		printf("SWEET BOX: mailbox state %u, not pending; skipping\n", h->state);
 +		kmem_free(kernel_map, kva, BOX_BYTES);
 +		return NULL;
