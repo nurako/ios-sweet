@@ -1,4 +1,16 @@
 
+## 2026-12-04 - SWEETBOX via ADT (boot-image payload), mailbox bypass
+
+- `fastboot flash userdata` leaves the userdata-tail mailbox stale, so `0400` now also installs
+  from the boot image: `tools/mkadt.py --box [DEST=]SRC` emits `/sweet-box` (`version`, `count`,
+  `file<N>` = `u16 destlen | dest | u32 size | data`). `sweet_box_adt_init()` runs in `bsd_init`
+  after `sweet_box_init()`, needs `sweetboxroot=1`, reuses `box_path_ok`/`box_root_allowed_path`
+  and does not consult mailbox state. Prints `SWEET BOX: ADT: N file(s), root install on`,
+  `SWEET BOX: ADT installed PATH (SIZE B)`, `SWEET BOX: ADT done, K/N installed`.
+- Proved: `0400` (new `+461` hunk) applies on the reversed 46721824668 `xnu-buildtree` baseline
+  after 0200, then 0300/0500/0501 apply; `xnu-cc.py` syntax check of `bsd/dev/sweet_box.c`
+  against that tree: 0 failed. `check-patch-sources.sh` still 15 match / 3 skipped. Not booted.
+
 ## 2026-11-30 - GPU: reference plumbing diff (research only, no boot)
 
 - Read `xiongnemo/hakios-alioth` @ `alioth` `35bd9fa` (read-only clone at `/tmp/opencode/ref-plumbing`)

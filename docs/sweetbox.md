@@ -24,7 +24,8 @@ the phase-1 mechanism.
 ## What is on the branch (`hakios-autorun`)
 
 - `xnu/patches/0400-sweetbox.patch`:
-  - `bsd/dev/sweet_box.c` (new): verifies and unpacks the mailbox.
+  - `bsd/dev/sweet_box.c` (new): verifies and unpacks the mailbox, and installs
+    `/sweet-box` files from the boot image (ADT) when `sweetboxroot=1`.
   - `bsd/dev/sweet_ufs.c`: `sweet_ufs_box_read/write()` for the reserved
     1 MiB, bounded to that area; the console ring stays the last 1025 blocks.
   - `bsd/kern/bsd_init.c`: calls `sweet_box_init()` after the root mounts and
@@ -83,6 +84,19 @@ After all entries: `/private/var/tmp/SWEETBOX.done` is written, then the
 header state is stamped. `sweet-autorun` waits for a **non-empty** done file
 (cleared at the start of every `sweetbox=1` boot — there is no RTC, so mtimes
 cannot distinguish boots).
+
+## Boot-image (ADT) install
+
+Because `fastboot flash userdata` does not rewrite the mailbox reliably, the
+same allowlist can be fed from the boot image instead. `mkadt.py --box
+[DEST=]SRC` (repeatable) emits `/sweet-box`: `version=1`, `count`, and one
+`file<N>` property per entry, value = `u16 destlen | dest | u32 size | data`
+(dest is relative, no leading `/`). After the root mounts,
+`sweet_box_adt_init()` runs next to the mailbox path, independent of mailbox
+state, when the boot arg `sweetboxroot=1` is present. It prints
+`SWEET BOX: ADT: N file(s), root install on`, one
+`SWEET BOX: ADT installed /path (SIZE B)` per success, and
+`SWEET BOX: ADT done, K/N installed`. Parent directories must already exist.
 
 ## Commands
 
