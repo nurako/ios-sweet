@@ -6877,7 +6877,7 @@ handed:
 
 		glFlush();
 		sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-		got = sync != NULL ? glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 4000000ull) : GL_WAIT_FAILED;
+		got = sync != NULL ? glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 4000000ull) : 0x911d /* WAIT_FAILED */;
 		if (sync != NULL) {
 			glDeleteSync(sync);
 		}
