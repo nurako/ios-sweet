@@ -391,7 +391,7 @@ main(int argc, char **argv)
 		 * the UI goes on. The centre pixel is the cheap proof: our background is
 		 * 8,8,15,255, so an all-zero centre means the draw never landed.
 		 */
-		{
+		if ((frame % 30) == 1) {       /* (a readback waits on the frame: not every one) */
 			GLubyte probe[4] = { 0, 0, 0, 0 };
 
 			glReadPixels((GLint)(bounds.size.width * 3 / 2), (GLint)(bounds.size.height * 3 / 4), 1, 1,
