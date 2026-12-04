@@ -265,7 +265,7 @@ main(int argc, char **argv)
 	CGRect bounds = { { 0, 0 }, { 360, 800 } };        /* 1080 x 2400 at scale 3, the panel */
 	GLuint renderbuffer = 0, framebuffer = 0, program;
 	GLint offset;
-	unsigned frames, presented = 0, frame;
+	unsigned frames, presented = 0, skipped = 0, frame;
 	uint64_t began;
 	void *gl;
 
@@ -385,6 +385,28 @@ main(int argc, char **argv)
 		glUniform2f(offset, move, 0.0f);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		drew = now_ms();
+		/*
+		 * Apollo's rule (docs/reference-apollo-a650.md): a frame the GPU did not
+		 * finish is not presented -- the display keeps the last one that was, and
+		 * the UI goes on. The centre pixel is the cheap proof: our background is
+		 * 8,8,15,255, so an all-zero centre means the draw never landed.
+		 */
+		{
+			GLubyte probe[4] = { 0, 0, 0, 0 };
+
+			glReadPixels((GLint)(bounds.size.width * 3 / 2), (GLint)(bounds.size.height * 3 / 4), 1, 1,
+			    GL_RGBA, GL_UNSIGNED_BYTE, probe);
+			if (glGetError() != 0 || (probe[0] == 0 && probe[1] == 0 && probe[2] == 0)) {
+				skipped++;
+				if (skipped <= 3 || skipped % 30 == 0) {
+					printf("eagl_test: frame %u/%u skipped (the GPU did not draw this frame; the panel keeps "
+					    "the last one): centre %u,%u,%u,%u\n", frame, frames, probe[0], probe[1], probe[2],
+					    probe[3]);
+				}
+				usleep(pause_us);
+				continue;
+			}
+		}
 		shown = send_bool_ulong(context, "presentRenderbuffer:", GL_RENDERBUFFER);
 		if (shown) {
 			presented++;
@@ -401,7 +423,7 @@ main(int argc, char **argv)
 		}
 		usleep(pause_us);
 	}
-	printf("eagl_test: done: %u frames, %u presented in %llu ms; %s\n", frames, presented,
+	printf("eagl_test: done: %u frames, %u presented, %u skipped in %llu ms; %s\n", frames, presented, skipped,
 	    (unsigned long long)(now_ms() - began),
 	    getenv("EAGL_SHOW_PANEL") != NULL ? "the last frame went to HakiosGPU 0x7f (see hakios-show: for the kernel's answer)"
 	                                      : "no panel copy");
