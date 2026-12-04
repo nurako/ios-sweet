@@ -904,3 +904,25 @@ Wrong were the check and the retry:
 Boot: `... gpu_ib_chunks=1 gpu_exact=0`, `gl_test`. Expect `submission 1: the fence packet is the last thing in
 the ring (words 123..187)`, and on a stall `submission 1's ring range is ... 123..187` plus
 `the retry drew (fence N, 8 IB(s) of submission 1 re-emitted, ...)`.
+
+## 28. 2026-12-04: ios-apollo's in-place soft reset replaces the power cycle; 5 s watchdog
+
+Source: EmirCakir7/ios-apollo @ 9b58cc9, `xnu/patches/0163` and `0174` (their boot 110: eight hangs, each
+`cp fault 0, int 0`, IB1 `rem 0` or frozen, each back in 2 ms). Ported:
+
+1. `CP_SQE_CNTL = 0`.
+2. `RBBM_SW_RESET_CMD` (0x0043) = 1, read back, 100 us, = 0, 100 us.
+3. `SMMU_CB_FSR` of the CP's context: write back the bits read (our clients are ASIDs in that one context).
+4. `core_hw_regs()`: the step-19 block, now a function shared with `step_core_start()` (silent while kept).
+5. Bases to ring/SQE, `CP_RB_CNTL`, `cp_rptr_shadow_enable(0)`, `CP_SQE_CNTL = 1`, 2 ms.
+6. Ring word 0: `CP_ME_INIT` {0x2f, 3, 0x20000000, 0,0,0,0,0} + `CP_SET_SECURE_MODE 0`; `CP_RB_WPTR = 11`.
+7. Poll `CP_RB_RPTR == 11` and `RBBM_STATUS` idle (2 s), fail on `CP_HW_FAULT`.
+8. `ring_at = ring_sent = 11`; fence word := last submission (waiters retire); wake the irq event.
+
+Called first from `gpu_park_retry()` and `hakios_gpu_recover()`; `gpu_core_restart()` (GMU/GX power cycle)
+only on failure. `gpu_dead` after 3 soft resets in a minute → `hakios_gpu_ready()` false.
+`hakios_gpu_watchdog()`: 5 s, `CP_HW_FAULT`/`CP_INTERRUPT_STATUS` 0, run from the watch thread; the thread is
+armed by default, `gpu_recover=0` disables all of it.
+
+Note: `tools/regen-0200.sh --run 46296157466` cannot reverse HEAD's 0200 (that tree predates the AHB-fence
+commits); regenerated against run 46721824668 (the CI build of the current `hakios-integrate` tip, bf38b1f).

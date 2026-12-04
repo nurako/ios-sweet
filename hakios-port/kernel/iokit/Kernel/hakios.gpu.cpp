@@ -95,6 +95,7 @@ int hakios_gpu_sleep(void);
 bool hakios_gpu_wake(void);
 bool hakios_gpu_hung(void);
 bool hakios_gpu_recover(void);
+bool hakios_gpu_watchdog(void);                 /* (5 s, ios-apollo 0174): the always-on park watchdog */
 bool hakios_gpu_fence_failed(uint32_t fence);
 bool hakios_gpu_space_faulted(void * space);
 void hakios_gpu_test_hang(void);
@@ -901,6 +902,10 @@ gpuWatchWork(thread_call_param_t, thread_call_param_t)
 	uint64_t deadline;
 
 	IOLockLock(gGPULock);
+	/* (the 5 s park watchdog first: it is cheap and keeps the core's power on; then the 2 s stillness recovery) */
+	if (hakios_gpu_watchdog()) {
+		gGPUReported = false;
+	}
 	bool hung = hakios_gpu_hung();
 	if (gGPULoud && hung) {
 		IOLog("HakiosGPU: loud: watch: a submission is outstanding and the GPU has not moved for 2 s; recovering\n");
@@ -982,14 +987,19 @@ HakiosGPUStart(void)
 		gGPUWakeCall = thread_call_allocate_with_options(gpuWakeWork, NULL, THREAD_CALL_PRIORITY_HIGH, 0);
 		IOLog("HakiosGPU: the GPU sleeps while the screen is off (gpu_sleep=1)\n");
 	}
-	uint32_t recover = 0, testHang = 0;
-	if (gGPULock != NULL && PE_parse_boot_argn("gpu_recover", &recover, sizeof(recover)) && recover != 0) {
+	/*
+	 * The watch is always on (ios-apollo's xnu 0174): a submission not done after 5 s is reset in place, and a GPU that
+	 * has not moved for 2 s is recovered; gpu_recover=0 turns all of it off for an A/B boot.
+	 */
+	uint32_t recover = 1, testHang = 0;
+	PE_parse_boot_argn("gpu_recover", &recover, sizeof(recover));
+	if (gGPULock != NULL && recover != 0) {
 		uint64_t deadline;
 
 		gGPUWatchCall = thread_call_allocate_with_options(gpuWatchWork, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
 		clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(gGPUWatchCall, deadline);
-		IOLog("HakiosGPU: a hung GPU is brought back (gpu_recover=1)\n");
+		IOLog("HakiosGPU: a hung GPU is brought back (gpu_recover=1; gpu_recover=0 turns this off)\n");
 		if (PE_parse_boot_argn("gpu_test_hang", &testHang, sizeof(testHang)) && testHang != 0) {
 			gGPUTestHangCall = thread_call_allocate_with_options(gpuTestHangWork, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
 			clock_interval_to_deadline(testHang, kSecondScale, &deadline);

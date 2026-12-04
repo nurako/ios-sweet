@@ -3122,18 +3122,16 @@ ring_window(void)
 
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
-static bool
-step_core_start(void)
+/*
+ * The 3D core's register block, as Linux's a6xx hw_init writes it before the command processor starts. step_core_start()
+ * uses it at boot; gpu_soft_reset_inplace() uses it again after a reset (ios-apollo xnu 0163's core_hw_regs()).
+ */
+static void
+core_hw_regs(void)
 {
 	static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01,
 		                                  0xb601, 0xf810 };
-	uint32_t blind = 0;
 
-	if (!cx_ready() || !core_is_on || !core_space_is_on) {
-		return false;
-	}
-	announce("write the 3D core's registers as Linux does before it starts the command processor: the first writes "
-	    "to the core itself");
 	put(&gbif, "halt", GBIF_HALT, 0);
 	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
 	put(&gpu, "rbbm_secvid_tsb_cntl", RBBM_SECVID_TSB_CNTL, 0);
@@ -3181,6 +3179,19 @@ step_core_start(void)
 	}
 	put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
+}
+
+static bool
+step_core_start(void)
+{
+	uint32_t blind = 0;
+
+	if (!cx_ready() || !core_is_on || !core_space_is_on) {
+		return false;
+	}
+	announce("write the 3D core's registers as Linux does before it starts the command processor: the first writes "
+	    "to the core itself");
+	core_hw_regs();
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -3870,6 +3881,18 @@ static TUNABLE(uint32_t, gRptrShadow, "gpu_rptr_shadow", 0);    /* (the CP's rea
 static bool cp_rptr_shadow_on;          /* boot-arg gpu_rptr_shadow=0: read the CP's read position from memory */
 static bool gpu_kept;
 static uint32_t gpu_fence;              /* the number of the last submission */
+/*
+ * The in-place soft reset (ios-apollo xnu 0163) and its watchdog (0174): three soft resets within a minute and the GPU
+ * is declared dead, so hakios_gpu_ready() is false and clients get an error instead of hanging. gpu_recover=0 turns
+ * the whole recovery machinery off (HakiosGPU does not start its watch), so gpu_dead can stay false there.
+ */
+static bool gpu_dead;
+static uint64_t gpu_soft_at[3];
+static uint32_t gpu_soft_resets;
+static uint32_t gpu_watch_fence;
+static uint64_t gpu_watch_since;
+#define GPU_WATCHDOG_MS         5000
+
 
 /*
  * The command processor's read position. Usually the CP_RB_RPTR register. With the RPTR writeback on (NO_UPDATE
@@ -4151,7 +4174,7 @@ hakios_adreno_stop(void)
 bool
 hakios_gpu_ready(void)
 {
-	return gpu_kept;
+	return gpu_kept && !gpu_dead;
 }
 
 /* The answers to msm's GET_PARAM (Linux's adreno_get_param for this GPU; the numbers are msm_drm.h's). */
@@ -5815,6 +5838,158 @@ gpu_recover_allowed(void)
 	return true;
 }
 
+/*
+ * ios-apollo (EmirCakir7/ios-apollo @ 9b58cc9, xnu patch 0163) met this exact park on this exact GPU -- boot 110:
+ * eight hangs, each "cp fault 0, int 0", IB1 `rem 0` or frozen, each recovered in 2 ms -- with an in-place soft reset,
+ * no power cycle. Their sequence, as ported here (their code quoted first):
+ *
+ *   gpu_wr(gpu, GPU_CP_SQE_CNTL, 0);
+ *   gpu_wr(gpu, GPU_RBBM_SW_RESET_CMD, 1); (void)gpu_rd(...); delay(100);
+ *   gpu_wr(gpu, GPU_RBBM_SW_RESET_CMD, 0); delay(100);
+ *   fsr = gpu_rd(smmu, cb + SMMU_CB_FSR); if (fsr & SMMU_FSR_ALL) gpu_wr(smmu, cb + SMMU_CB_FSR, fsr);
+ *   core_hw_regs(gpu);                                     (step 19's register block again)
+ *   gpu_wr(gpu, GPU_CP_SQE_CNTL, 1); delay(2000);
+ *   ring: CP_ME_INIT {0x2f, 3, 0x20000000, 0,0,0,0,0}, then CP_SET_SECURE_MODE 0;
+ *   gpu_to_memory(ring, 4 * at); gpu_wr(gpu, GPU_CP_RB_WPTR, at);
+ *   poll CP_RB_RPTR == at and RBBM_STATUS idle, 2 s; fail on CP_HW_FAULT;
+ *   kept.at = kept.sent = at; scratch[KEPT_FENCE_AT] = kept.fence;   (everything before counts as done)
+ *
+ * Our SMMU has one context for the 3D core (clients are ASIDs in it, see space_load()), so there is one FSR to clear.
+ * `RBBM_SW_RESET_CMD` is register 0x0043 (the "0x43" of the apollo note); the value written is 1 then 0.
+ */
+static bool
+gpu_soft_reset_inplace(const char *why)
+{
+	uint32_t context = smmu_context(&core_space);
+	uint32_t at, rptr = ~0u, status = ~0u, fsr, recent = 0;
+	uint64_t began = mach_absolute_time(), ns, minute;
+	bool ok;
+
+	if (!gpu_kept || gpu_dead || gpu_asleep || !core_runs || !core_is_on) {
+		return false;
+	}
+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+	for (unsigned i = 0; i < 3; i++) {
+		if (gpu_soft_at[i] != 0 && began - gpu_soft_at[i] < minute) {
+			recent++;
+		}
+	}
+	if (recent >= 3) {
+		gpu_dead = true;
+		printf("adreno: gpu: %u in-place resets within a minute: THE GPU IS DECLARED DEAD; clients get errors from now "
+		    "on (hakios_gpu_ready() is false)\n", recent);
+		return false;
+	}
+	/* 1. stop the command processor */
+	wr(gpu.base + CP_SQE_CNTL, 0);
+	/* 2. the core's own reset (0x0043): assert, 100 us, release, 100 us */
+	wr(gpu.base + RBBM_SW_RESET_CMD, 1);
+	(void)rd(gpu.base + RBBM_SW_RESET_CMD);
+	sleep_us(100);
+	wr(gpu.base + RBBM_SW_RESET_CMD, 0);
+	sleep_us(100);
+	/* 3. the SMMU's record of any fault, so a stale one is not read as this attempt's */
+	fsr = rd(smmu.base + context + SMMU_CB_FSR);
+	if (fsr != 0) {
+		wr(smmu.base + context + SMMU_CB_FSR, fsr);     /* (write-one-to-clear, as apollo) */
+	}
+	/* 4. the register block again, as at boot (put() is silent while the GPU is kept: `quiet') */
+	core_hw_regs();
+	/* 5. the command processor again, with ME_INIT and out of secure mode at ring word 0 */
+	ring_at = ring_sent = 0;
+	wr(gpu.base + CP_SQE_INSTR_BASE, CORE_SQE_ADDRESS);
+	wr(gpu.base + CP_SQE_INSTR_BASE + 4, 0);
+	wr(gpu.base + CP_RB_BASE, CORE_RING_ADDRESS);
+	wr(gpu.base + CP_RB_BASE + 4, 0);
+	wr(gpu.base + CP_RB_CNTL, CP_RB_CNTL_VALUE);
+	cp_rptr_shadow_enable(0);
+	wr(gpu.base + CP_SQE_CNTL, 1);
+	sleep_us(2000);
+	ring_command(CP_ME_INIT, 8);
+	ring(0x0000002f);
+	ring(0x00000003);
+	ring(0x20000000);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring_command(CP_SET_SECURE_MODE, 1);
+	ring(0);
+	at = ring_at;
+	to_memory(core_ring.memory, 4 * at);
+	ring_sent = at;
+	wr(gpu.base + CP_RB_WPTR, at);
+	for (uint32_t i = 0; i < 20000 && (rptr != at || (status & ~1u)); i++) {
+		sleep_us(100);
+		rptr = cp_rptr();
+		status = rd(gpu.base + RBBM_STATUS);
+	}
+	ok = rptr == at && !(status & ~1u) && rd(gpu.base + CP_HW_FAULT) == 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	if (ok) {
+		/* (everything submitted before this counts as done, as apollo writes kept.fence: waiters retire) */
+		ring_at = ring_sent = at;
+		*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
+		to_memory(core_scratch.memory + GPU_FENCE_AT, 4);
+		thread_wakeup((event_t)&gpu_irq_event);
+		hang_still_since = 0;
+		gpu_watch_fence = 0;
+		gpu_soft_at[2] = gpu_soft_at[1];
+		gpu_soft_at[1] = gpu_soft_at[0];
+		gpu_soft_at[0] = began;
+		gpu_soft_resets++;
+		printf("adreno: gpu: in-place soft reset after submission %u (%s): back in %llu ms, reset %u (SMMU FSR was "
+		    "%#x, no power cycle); submissions up to %u count as done\n", gpu_fence, why, ns / NSEC_PER_MSEC,
+		    gpu_soft_resets, fsr, gpu_fence);
+	} else {
+		printf("adreno: gpu: in-place soft reset after submission %u (%s) FAILED: ring read up to %u of %u, status %#x, "
+		    "CP fault %#x, SMMU FSR %#x\n", gpu_fence, why, rptr, at, status, rd(gpu.base + CP_HW_FAULT), fsr);
+	}
+	return ok;
+}
+
+/*
+ * ios-apollo xnu 0174's watchdog: clients with short waits may never reach a 1 s wait, so every 5 s a submission whose
+ * fence has not moved, with no CP fault and no CP interrupt, gets the in-place reset. Bound by the 3-a-minute rule
+ * inside gpu_soft_reset_inplace(). Called from HakiosGPU's watch thread every 250 ms (gpu_recover=0 turns it off).
+ */
+bool
+hakios_gpu_watchdog(void)
+{
+	uint64_t now = mach_absolute_time(), window;
+	uint32_t word;
+
+	if (!gpu_kept || gpu_dead || gpu_asleep || !core_runs) {
+		gpu_watch_fence = 0;
+		return false;
+	}
+	word = hakios_gpu_fence_word();
+	if ((int32_t)(word - gpu_fence) >= 0) {
+		gpu_watch_fence = 0;                    /* (nothing outstanding) */
+		return false;
+	}
+	if (gpu_watch_fence != gpu_fence) {
+		gpu_watch_fence = gpu_fence;            /* (a new submission: its clock starts now) */
+		gpu_watch_since = now;
+		return false;
+	}
+	nanoseconds_to_absolutetime((uint64_t)GPU_WATCHDOG_MS * NSEC_PER_MSEC, &window);
+	if (now - gpu_watch_since < window) {
+		return false;
+	}
+	if (rd(gpu.base + CP_HW_FAULT) != 0 || rd(gpu.base + CP_INTERRUPT_STATUS) != 0) {
+		return false;                           /* (a fault is the fault path's business, not a park) */
+	}
+	printf("adreno: gpu: watchdog: submission %u not done after %u s (word %u, CP fault 0, int 0)\n", gpu_fence,
+	    GPU_WATCHDOG_MS / 1000, word);
+	if (!gpu_soft_reset_inplace("the 5 s watchdog")) {
+		return false;
+	}
+	gpu_watch_fence = 0;
+	return true;
+}
+
 bool
 hakios_gpu_recover(void)
 {
@@ -5822,9 +5997,9 @@ hakios_gpu_recover(void)
 	uint64_t began = mach_absolute_time(), ns;
 	uint32_t done;
 	struct gpu_space *blamed;
-	bool ok;
+	bool ok = false, soft = false;
 
-	if (!gpu_recover_allowed()) {
+	if (gpu_dead) {
 		return false;
 	}
 	to_memory((vm_offset_t)word, 4);
@@ -5832,13 +6007,26 @@ hakios_gpu_recover(void)
 	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
 	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
 	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
-	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
-	    gpu_recoveries + 1);
+	    "is %s's; bringing it back\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's");
 	hakios_gpu_report("hung");
-	ok = gpu_core_restart(true, done, gpu_fence, blamed);
+	/*
+	 * ios-apollo 0163 first (the 2 ms in-place reset: the core's power stays on and nobody is blamed), the full
+	 * power cycle only if that did not take (or if it has been used up for this minute).
+	 */
+	ok = gpu_soft_reset_inplace("the watchdog");
+	if (ok) {
+		soft = true;
+	} else if (gpu_recover_allowed()) {
+		ok = gpu_core_restart(true, done, gpu_fence, blamed);
+	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-	printf("adreno: %s after %llu ms; submissions %u to %u are lost\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
-	    ns / NSEC_PER_MSEC, done + 1, gpu_fence);
+	if (ok && soft) {
+		printf("adreno: THE GPU IS BACK after %llu ms (in place); submissions up to %u count as done\n",
+		    ns / NSEC_PER_MSEC, gpu_fence);
+	} else {
+		printf("adreno: %s after %llu ms; submissions %u to %u are lost\n",
+		    ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK", ns / NSEC_PER_MSEC, done + 1, gpu_fence);
+	}
 	return ok;
 }
 
@@ -6004,11 +6192,10 @@ gpu_park_retry(uint32_t fence)
 	}
 	gpu_retried_fence = fence;
 	printf("adreno: gpu: the first submission parked with no fault; reset and retry\n");
-	if (!gpu_recover_allowed()) {
-		return;
-	}
-	if (!gpu_core_restart(false, 0, 0, NULL)) {
-		printf("adreno: gpu: ... the retry was not made: the GPU did not come back\n");
+	/* (apollo 0163 in place first; the power cycle only if it does not take) */
+	if (!gpu_soft_reset_inplace("a parked submission") &&
+	    !(gpu_recover_allowed() && gpu_core_restart(false, 0, 0, NULL))) {
+		printf("adreno: gpu: ... the retry was not made: the reset did not take\n");
 		return;
 	}
 	/*
