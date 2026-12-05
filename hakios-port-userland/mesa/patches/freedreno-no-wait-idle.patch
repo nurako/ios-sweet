@@ -1,0 +1,27 @@
+No CP_WAIT_FOR_IDLE from freedreno (hakios, Mi 11X).
+
+The wait sits behind a parked submission that never retires; the core then stops inside the IB at
+dword 256 with ROQ free. OUT_WFI/OUT_WFI5 emit nothing. Experiment: does a draw whose stream has no
+wait complete?
+
+--- a/src/freedreno/drm/freedreno_ringbuffer.h
++++ b/src/freedreno/drm/freedreno_ringbuffer.h
+@@ -379,14 +379,15 @@
+ static inline void
+ OUT_WFI(struct fd_ringbuffer *ring)
+ {
+-   OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+-   OUT_RING(ring, 0x00000000);
++   /* (hakios, 2026-12-05) No CP_WAIT_FOR_IDLE: on this GPU the wait sits behind a parked
++    * submission that can never retire, and the core then stops inside the IB. Emitted nothing. */
++   (void)ring;
+ }
+ 
+ static inline void
+ OUT_WFI5(struct fd_ringbuffer *ring)
+ {
+-   OUT_PKT7(ring, CP_WAIT_FOR_IDLE, 0);
++   (void)ring;
+ }
+ 
+ #ifdef __cplusplus
