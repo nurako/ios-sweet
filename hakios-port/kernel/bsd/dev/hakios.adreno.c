@@ -3074,6 +3074,9 @@ static bool ring_window_open;                   /* opened at this start of the c
 static uint32_t ring_window_asked, ring_window_refused;
 
 static bool
+static bool	gpu_soft_reset_inplace(const char *why);     /* (defined below; the ring waits for it) */
+
+static bool
 ring_switch_wanted(void)
 {
 	if (gpu_ring_switch < 0) {
@@ -5404,12 +5407,38 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	 */
 	updates = gTableUpdate && gpu_spaces_on() && (gpu_space_now != NULL || switch_to != NULL);
 	wanted = 22 + (updates ? 11 : 0) + 4 * count + (switch_to != NULL ? RING_SWITCH_WORDS : 0);
-	for (int i = 0; i < 20000; i++) {
-		room = (cp_rptr() + RING_WORDS - ring_at - 1) % RING_WORDS;
-		if (room >= wanted) {
-			break;
+	/*
+	 * Room comes back only if the core drains the ring. A parked submission leaves it drained never, so this
+	 * loop used to spin its full 2 s and then refuse; and the submission behind it waited on the same park.
+	 * Measured on device: eagl_test drew and presented frames 1-3 and then printed nothing for a minute,
+	 * blocked inside Mesa's next submit. When RPTR has not moved for 2 s the core is parked, not slow:
+	 * reset it in place (2 ms, no power cycle) and let this submission through -- the reset-and-resubmit that
+	 * did draw a frame on 2026-12-04.
+	 */
+	{
+		uint32_t seen = cp_rptr();
+		unsigned still = 0;
+
+		for (int i = 0; i < 20000; i++) {
+			room = (cp_rptr() + RING_WORDS - ring_at - 1) % RING_WORDS;
+			if (room >= wanted) {
+				break;
+			}
+			if (cp_rptr() == seen) {
+				if (++still == 20000) {         /* 2 s at 100 us: parked */
+					printf("adreno: gpu: ring full for %u words (%u free), RPTR %u unmoved for 2 s: "
+					    "resetting in place and taking the submission\n", wanted, room, seen);
+					if (gpu_soft_reset_inplace("a full ring no one drains")) {
+						seen = cp_rptr();
+						still = 0;
+					}
+				}
+			} else {
+				seen = cp_rptr();
+				still = 0;
+			}
+			sleep_us(100);
 		}
-		sleep_us(100);
 	}
 	if (room < wanted) {
 		printf("adreno: the ring has no room for a submission of %u words in %u free (RPTR %u, ring_at %u): not taken\n",
