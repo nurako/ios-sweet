@@ -10,8 +10,8 @@
 #   IOS_SDK=~/theos/sdks/iPhoneOS16.5.sdk ./build.sh
 #   CLANG=$(xcrun --find clang) IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path) ./build.sh
 #
-# The EAGL/window-server library (libhakios.gl.dylib) is NOT built here: it
-# needs userland/eagl.c, which this milestone deliberately defers.
+# The EAGL/window-server library (libhakios.gl.dylib) and its client test are
+# built by ./build-eagl.sh (userland/eagl/ is now ported; see eagl/PORT-NOTES.md).
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 ROOT=$(pwd)

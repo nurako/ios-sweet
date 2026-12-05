@@ -161,6 +161,141 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 /* ---- the panel copy the reference's 2D test asks for ------------------- */
 
 /*
+ * Boot-arg panel_stats=1 (the default when adreno_loud=1): after a copy, where
+ * the picture is -- the source's and the panel's rows with a non-black pixel,
+ * per 100 rows, the four corners, and how many rows differ (the console's own
+ * text, which shares this framebuffer and paints over anything the GPU put
+ * there). Reading the panel back is the only way to tell "the copy is wrong"
+ * from "the GPU drew little" without a camera.
+ */
+static uint32_t panel_stats = ~0u;              /* (whether the boot-arg was read) */
+static uint32_t panel_copies, panel_said;
+
+static bool
+panel_stats_on(void)
+{
+	if (panel_stats == ~0u) {
+		uint32_t loud = 0, want = 0;
+
+		if (PE_parse_boot_argn("panel_stats", &want, sizeof(want))) {
+			panel_stats = want != 0;
+		} else {
+			PE_parse_boot_argn("adreno_loud", &loud, sizeof(loud));
+			panel_stats = loud != 0;
+		}
+	}
+	return panel_stats != 0;
+}
+
+#define PANEL_BANDS             24              /* (a 100-row band of the 2400-row panel) */
+
+struct panel_rows {
+	uint32_t min, max;                      /* first and last row with a non-black pixel */
+	uint32_t rows;                          /* how many such rows */
+	uint32_t pixels;                        /* ... and pixels, of the every-fourth sampled */
+	uint32_t band[PANEL_BANDS];
+	bool seen;
+};
+
+/* Where a row of `width` pixels has something that is not black (blue first, as the panel and both test surfaces are). */
+static void
+panel_scan(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes, struct panel_rows *r)
+{
+	uint32_t band_rows = (height + PANEL_BANDS - 1) / PANEL_BANDS;
+
+	bzero(r, sizeof(*r));
+	for (uint32_t y = 0; y < height; y++) {
+		const uint8_t *row = pixels + (size_t)y * row_bytes;
+		uint32_t n = 0;
+
+		for (uint32_t x = 0; x < width; x += 4) {        /* (a text line or a colour band is thousands of pixels) */
+			const uint8_t *p = row + (size_t)x * 4;
+
+			if (p[0] > 8 || p[1] > 8 || p[2] > 8) {
+				n++;
+			}
+		}
+		if (n != 0) {
+			uint32_t band = band_rows != 0 ? y / band_rows : 0;
+
+			if (!r->seen) {
+				r->min = y;
+				r->seen = true;
+			}
+			r->max = y;
+			r->rows++;
+			r->pixels += n;
+			if (band < PANEL_BANDS) {
+				r->band[band] += n;
+			}
+		}
+	}
+}
+
+static void
+panel_print(const char *what, const struct panel_rows *r, uint32_t width, uint32_t height, uint32_t row_bytes)
+{
+	if (!r->seen) {
+		printf("HAKIOS GPU: panel stats: %s %ux%u row %u: NO non-black pixel\n", what, width, height, row_bytes);
+		return;
+	}
+	printf("HAKIOS GPU: panel stats: %s %ux%u row %u: rows %u..%u (%u rows, %u pixels); %u-row bands:",
+	    what, width, height, row_bytes, r->min, r->max, r->rows, r->pixels,
+	    (height + PANEL_BANDS - 1) / PANEL_BANDS);
+	for (unsigned i = 0; i < PANEL_BANDS; i++) {
+		printf(" %u", r->band[i]);
+	}
+	printf("\n");
+}
+
+/* A row of the panel after the copy, against the source row it was made from: how much of it the console has repainted. */
+static uint32_t
+panel_diff(const uint8_t *panel, uint32_t panel_row, const uint8_t *src, uint32_t src_row, uint32_t width, bool flip,
+    uint32_t rows)
+{
+	uint32_t different = 0;
+
+	for (uint32_t y = 0; y < rows; y++) {
+		const uint8_t *a = panel + (size_t)y * panel_row;
+		const uint8_t *b = src + (size_t)(flip ? rows - 1 - y : y) * src_row;
+		uint32_t n = 0;
+
+		for (uint32_t x = 0; x < width; x += 4) {
+			const uint8_t *pa = a + (size_t)x * 4, *pb = b + (size_t)x * 4;
+
+			if (pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2]) {
+				n++;
+			}
+		}
+		if (n >= 4) {
+			different++;
+		}
+	}
+	return different;
+}
+
+static void
+panel_corners(const char *what, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes)
+{
+	const struct { uint32_t x, y; const char *name; } corners[] = {
+		{ 2, 2, "top left" }, { width - 3, 2, "top right" },
+		{ 2, height - 3, "bottom left" }, { width - 3, height - 3, "bottom right" },
+	};
+
+	if (width < 4 || height < 4) {
+		printf("HAKIOS GPU: panel stats: %s corners: the picture is %ux%u, too small for corners\n", what, width, height);
+		return;
+	}
+	printf("HAKIOS GPU: panel stats: %s corners:", what);
+	for (unsigned i = 0; i < sizeof(corners) / sizeof(corners[0]); i++) {
+		const uint8_t *p = pixels + (size_t)corners[i].y * row_bytes + (size_t)corners[i].x * 4;
+
+		printf(" %s %u %u %u", corners[i].name, p[0], p[1], p[2]);
+	}
+	printf("\n");
+}
+
+/*
  * The kernel text console already mapped the boot framebuffer with
  * ml_io_map_unmappable() (osfmk/console/video_console.c, initialize_screen)
  * and keeps the virtual address in the global `vinfo': 0x9c000000,
@@ -215,19 +350,27 @@ hakios_gpu_phys_ok(uint64_t phys, uint64_t size, bool scanout)
 	return scanout && fb != 0 && fb_size != 0 && phys >= fb && phys + size <= fb + fb_size;
 }
 
+/*
+ * Copy `pixels` onto the panel. Row 0 of the source goes to row 0 of the panel (the top): the caller owns the
+ * orientation. `flags & 1` says the source is bottom-up instead (a GL render target handed over as it lies: its row 0
+ * is the bottom), and the copy then reads source row rows-1-y for panel row y. The source's own pitch is `row_bytes`
+ * (4352 for a 1080-pixel GPU surface aligned to 64 bytes; 4320 for a packed CPU copy) and the panel's is vinfo's
+ * (4320): the numbers are used verbatim, never derived from each other. If the picture is shorter than the panel the
+ * rows it does not cover are cleared, or the console's old text stays visible there (the "artefacts at the bottom").
+ */
 void
-MiniIOMobileFramebufferShow(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes)
+MiniIOMobileFramebufferShow(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes, uint32_t flags)
 {
-	static bool said;
 	uint8_t *dst = (uint8_t *)vinfo.v_baseaddr;
 	uint32_t dst_row = vinfo.v_rowbytes;
 	uint32_t src_row = row_bytes != 0 ? row_bytes : width * 4u;
-	uint32_t rows, bytes;
+	uint32_t rows, bytes, panel_width;
+	bool flip = (flags & 1u) != 0;
+	struct panel_rows source, before, after;
 
 	if (pixels == NULL || dst == NULL || vinfo.v_width == 0 || vinfo.v_height == 0 ||
 	    dst_row == 0 || src_row == 0) {
-		if (!said) {
-			said = true;
+		if (panel_said++ < 4) {
 			printf("HAKIOS GPU: panel copy skipped: no writable console framebuffer "
 			    "(vinfo base %p, %ux%u stride %u)\n", (void *)vinfo.v_baseaddr,
 			    vinfo.v_width, vinfo.v_height, vinfo.v_rowbytes);
@@ -235,25 +378,53 @@ MiniIOMobileFramebufferShow(const uint8_t *pixels, uint32_t width, uint32_t heig
 		return;
 	}
 	rows = height < vinfo.v_height ? height : vinfo.v_height;
-	bytes = (width < vinfo.v_width ? width : vinfo.v_width) * 4u;
+	panel_width = width < vinfo.v_width ? width : vinfo.v_width;
+	bytes = panel_width * 4u;
 	if (bytes > dst_row) {
 		bytes = dst_row;
 	}
 	if (bytes > src_row) {
 		bytes = src_row;
 	}
-	for (uint32_t y = 0; y < rows; y++) {
-		memcpy(dst + (size_t)y * dst_row, pixels + (size_t)y * src_row, bytes);
-	}
-	/* The mapping is write-combined: make sure the stores reach the panel. */
-	__asm__ volatile("dsb sy" ::: "memory");
-	if (!said) {
-		said = true;
-		printf("HAKIOS GPU: panel copy %ux%u row %u -> %ux%u row %u via the console "
-		    "framebuffer mapping (vinfo %p, phys %#llx)\n", width, height, src_row,
+	/*
+	 * Every distinct geometry, not once per boot: the boot's own step-22 copy (1080x2400 at row 4352) used to be the
+	 * only line, and a test's 0x7f SHOW at another pitch was never shown at all.
+	 */
+	if (panel_said < 8) {
+		panel_said++;
+		printf("HAKIOS GPU: panel copy %ux%u row %u%s -> %ux%u row %u via the console framebuffer mapping "
+		    "(vinfo %p, phys %#llx)\n", width, height, src_row, flip ? " (bottom-up)" : "",
 		    vinfo.v_width, vinfo.v_height, dst_row, (void *)vinfo.v_baseaddr,
 		    (unsigned long long)vinfo.v_physaddr);
 	}
+	if (panel_stats_on() && (panel_copies == 0 || panel_copies % 25 == 0)) {
+		panel_scan(pixels, panel_width, rows, src_row, &source);
+		panel_scan(dst, vinfo.v_width, vinfo.v_height, dst_row, &before);
+	}
+	for (uint32_t y = 0; y < rows; y++) {
+		memcpy(dst + (size_t)y * dst_row, pixels + (size_t)(flip ? rows - 1 - y : y) * src_row, bytes);
+	}
+	for (uint32_t y = rows; y < vinfo.v_height; y++) {
+		memset(dst + (size_t)y * dst_row, 0, dst_row);
+	}
+	/* The mapping is write-combined: make sure the stores reach the panel. */
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (panel_stats_on() && (panel_copies == 0 || panel_copies % 25 == 0)) {
+		uint32_t repainted;
+
+		/* (the scan of the panel AFTER the copy, before any line below draws text on it again) */
+		panel_scan(dst, vinfo.v_width, vinfo.v_height, dst_row, &after);
+		repainted = panel_diff(dst, dst_row, pixels, src_row, panel_width, flip, rows);
+		panel_print("source", &source, panel_width, rows, src_row);
+		panel_print("panel before", &before, vinfo.v_width, vinfo.v_height, dst_row);
+		panel_print("panel after", &after, vinfo.v_width, vinfo.v_height, dst_row);
+		printf("HAKIOS GPU: panel stats: %u of the %u copied rows differ from the source (the console's own text, "
+		    "which shares this framebuffer); %ux%u put at panel rows 0..%u%s\n", repainted, rows, width, height,
+		    rows - 1, flip ? ", bottom-up" : ", top-down");
+		panel_corners("source", pixels, panel_width, rows, src_row);
+		panel_corners("panel", dst, vinfo.v_width, vinfo.v_height, dst_row);
+	}
+	panel_copies++;
 }
 
 /* ---- GICv3 shared peripheral interrupts -------------------------------- */

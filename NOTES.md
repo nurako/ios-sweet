@@ -1,4 +1,30 @@
 
+## 2026-12-04 - SWEETBOX via ADT (boot-image payload), mailbox bypass
+
+- `fastboot flash userdata` leaves the userdata-tail mailbox stale, so `0400` now also installs
+  from the boot image: `tools/mkadt.py --box [DEST=]SRC` emits `/sweet-box` (`version`, `count`,
+  `file<N>` = `u16 destlen | dest | u32 size | data`). `sweet_box_adt_init()` runs in `bsd_init`
+  after `sweet_box_init()`, needs `sweetboxroot=1`, reuses `box_path_ok`/`box_root_allowed_path`
+  and does not consult mailbox state. Prints `SWEET BOX: ADT: N file(s), root install on`,
+  `SWEET BOX: ADT installed PATH (SIZE B)`, `SWEET BOX: ADT done, K/N installed`.
+- Proved: `0400` (new `+461` hunk) applies on the reversed 46721824668 `xnu-buildtree` baseline
+  after 0200, then 0300/0500/0501 apply; `xnu-cc.py` syntax check of `bsd/dev/sweet_box.c`
+  against that tree: 0 failed. `check-patch-sources.sh` still 15 match / 3 skipped. Not booted.
+
+## 2026-11-30 - GPU: reference plumbing diff (research only, no boot)
+
+- Read `xiongnemo/hakios-alioth` @ `alioth` `35bd9fa` (read-only clone at `/tmp/opencode/ref-plumbing`)
+  against our `hakios.adreno.c` / `hakios.gpu.cpp`; wrote `docs/reference-gpu-plumbing.md`
+  (table with file:line + quotes, packet-order block, 6 ranked changes).
+- Answers: (1) fence 0 **is** "done" at the primitive (`done(0)` true, `WAIT_FENCE 0` succeeds), but a
+  real submission never gets 0 (counter skips 0; failed submit → `kIOReturnTimeout`) and the reference's
+  CPU_PREP waits `hakios_gpu_last()`, not `b->fence` — ours waits `b->fence`, so an unsubmitted BO is
+  "done" in 0 us. (2) On a cold/warm start the reference never trusts the block: step 4 calls
+  `stale_stop()` (GMU CM3 reset, GX off, RPMh asleep, all SMMU contexts off, CX collapse) and refuses
+  if CX is off but GX is on; we have that code verbatim, so the warm-boot question is which branch runs.
+- Top-ranked change: `hakios.gpu.cpp:2691` `waitFence = b->fence` → `hakios_gpu_last()`. Next: drop the
+  post-IB `CACHE_INVALIDATE` (`hakios.adreno.c:5506-5507`), restore `|| gGPUReported` in `gpuWait`.
+
 ## 2026-11-28 (night) - GPU: the first submission of a boot draws; later submissions stall
 
 - Measured truth: per-client SMMU space plus a correctly encoded `CP_SMMU_TABLE_UPDATE`
@@ -137,6 +163,212 @@ Reproduction: `adreno=22 adreno_keep=1 gpu_irq=1 adreno_loud=1`, run
 `/usr/local/bin/gl_test` (the launchd job needs /var/tmp/run-gl-test; the manual
 run through `tools/sweet-usbsh.sh` is the reliable path).
 ## 2026-11-28 (late 2) - GPU: the hakios-metal reference runs one shared SMMU space
+## 2026-12-04 (gpu2) - GPU: the park recovery is ios-apollo's in-place soft reset, and an always-on watchdog
+
+ios-apollo (EmirCakir7, xnu `0163`/`0174`) met this exact park on this same GPU: boot 110, eight hangs, each
+`cp fault 0, int 0`, IB1 `rem 0` or frozen, each recovered in **2 ms** by an in-place soft reset, no power cycle.
+
+Ported as `gpu_soft_reset_inplace(why)` in `hakios-port/kernel/bsd/dev/hakios.adreno.c`, in apollo's order:
+`CP_SQE_CNTL = 0`; `RBBM_SW_RESET_CMD` (0x0043) `= 1`, 100 us, `= 0`, 100 us; clear the SMMU context's `SMMU_CB_FSR`
+(write the bits read back, as they do; our one context serves every client -- clients are ASIDs in it); the whole
+core register block again (`core_hw_regs()`, extracted from `step_core_start()` so both use one copy); CP bases to
+ring/SQE, `CP_RB_CNTL`, `CP_SQE_CNTL = 1`, 2 ms; `CP_ME_INIT` {0x2f, 3, 0x20000000, 0,0,0,0,0} and
+`CP_SET_SECURE_MODE 0` at ring word 0; `CP_RB_WPTR = 11`; poll `CP_RB_RPTR == 11` and `RBBM_STATUS` idle for 2 s;
+on success `ring_at = ring_sent = 11` and the fence word := the last submission (**everything before counts as
+done**, so blocked waiters retire), one line:
+`adreno: gpu: in-place soft reset after submission N (why): back in K ms, reset R (SMMU FSR was 0x..., no power
+cycle); submissions up to N count as done`.
+
+Called **first** from `gpu_park_retry()` (a client submission that parked with no fault) and from
+`hakios_gpu_recover()` (the watch); the full GMU/GX power cycle is only the fallback. Three soft resets within a
+minute and the GPU is declared dead (`hakios_gpu_ready()` false, clients get errors).
+
+The watchdog (apollo `0174`) is `hakios_gpu_watchdog()`: every 250 ms from HakiosGPU's watch thread, a submission
+whose fence has not moved for 5 s, `CP_HW_FAULT == 0` and `CP_INTERRUPT_STATUS == 0`, is reset in place. The watch
+thread is now armed by default; `gpu_recover=0` turns the watchdog and every recovery off for an A/B boot.
+
+Boot to prove it: `adreno=22 adreno_keep=1 adreno_loud=1`, then `gl_test` twice; look for
+`adreno: gpu: in-place soft reset after submission N (...): back in K ms` and
+`adreno: gpu: ... the retry drew (fence M, ... re-emitted, ...)`, or
+`adreno: gpu: watchdog: submission N not done after 5 s (word W, CP fault 0, int 0)`.
+
+## 2026-11-29 (gpu2) - GPU: the chunk path's ring write is right; the tail check and the retry were not
+
+The phone's log (`submission 1: 8 chunk(s)`, `submission 2: 1 chunk(s)`, `ring_at 223`, `IB1 ... dwords 256 rem 63`)
+and a replay of the emitter's exact call sequence give: submission 1 = 64 words (11 table + 4 time + 2 + 2 + 8x4 IB +
+2 invalidate + 4 time + 2 scratch + 5 fence), submission 2 = 36 words, ending at 123 + 64 + 36 = **223**, with the
+completion packet in words 218..222 -- **the last five**. So there is no arithmetic or ordering bug in the chunk
+path: `wanted` (22 + 11 + 4*count, minus nothing for gpu_exact=0 because the reservation keeps the WFI word) is
+never short, each chunk packet is 4 words (header + address-lo/hi + size), and nothing is emitted after the fence
+event. `rem 63` inside a 256-dword chunk also says the CP *fetched* the chunk and parked in the pipeline.
+
+What was wrong was the diagnostic and the retry:
+
+- `ring_tail_say()` compared the fence packet against the last 8 words ending at **`ring_at`** -- "where the ring
+  ends now", which is a later submission's (or a retry's) end. In this log the readback is queued behind the parked
+  draw, so the draw's stall checks the readback's tail. It now uses the range recorded for **that submission**, set
+  after `ring_send()` (the first cut recorded `ring_to` before the emission -- a real bookkeeping bug), and says
+  when `ring_at` has moved past it.
+- **The emitter self-checks at submit time** (loud): `submission N: the fence packet is the last thing in the ring`
+  or `THE FENCE PACKET IS NOT THE RING'S TAIL (found X, last is 3)` with the 8 words -- at the one moment `ring_at`
+  is certainly that submission's end, so an emitter fault and a moved-`ring_at` can never be confused again.
+- **The retry re-emits the IB list recorded for the fence that parked** (`cp_submission_of(fence)`), which with
+  `gpu_ib_chunks=1` is that submission's chunk list -- before, it resubmitted whatever was queued last (the phone's
+  retry re-ran the readback's single chunk, not the draw's 8). If the list was truncated by the 16-IB record, it
+  refuses with a line rather than re-running a partial submission.
+
+Boot as before: `... gpu_ib_chunks=1 gpu_exact=0`, then `gl_test`. Look for `submission 1: the fence packet is the
+last thing in the ring (words 123..187)`, and on a stall `submission 1's ring range is ... 123..187` (not "a later
+submission's end"), then `the retry drew (fence N, 8 IB(s) of submission 1 re-emitted, ...)`.
+
+## 2026-11-29 (gpu2) - GPU: the chunk experiment (`gpu_ib_chunks=1`) and the ring-tail decode
+
+The clean-every-BO build still parks, sometimes after exactly 256 dwords (1 KiB, one CP IB prefetch) and sometimes
+after the whole IB (`rem 0`) with the fence word untouched. Two experiments, both one boot arg or one line:
+
+1. **`gpu_ib_chunks=1`** (`chunkIb()` in `submit()`, before the driver): each client IB is handed over as N
+   `CP_INDIRECT_BUFFER` packets of at most 256 dwords, **cut on PM4 packet boundaries** (so each chunk is a valid
+   command buffer; a single packet longer than 1 KiB is its own chunk). Bound 64 chunks; if it does not fit, the
+   whole IB is used and the line says so. Loud, once: `adreno: loud: submission N: M chunk(s) of <=256 dwords
+   (K command buffer(s), largest L dwords)`. If the 256-dword stop is the CP failing to fetch beyond one chunk, the
+   chunked form all completes; if the first chunk parks too, chunking is not the cause. The retry resubmits the same
+   (already chunked) list.
+2. **Ring-tail decode at a stall** (`ring_tail_say()`, always printed with the other stall lines): the last 8 ring
+   dwords and whether the completion packet (`46/4/<event>/<scratch+0x40>/0/<fence>`) is the last thing in the ring,
+   with the verdict `the ring write is right: the CP is not executing the tail` or `THE RING WRITE IS THE BUG`;
+   then the CP's queues: `CP_IB1_DWORDS`, `CP_IB1_REM_SIZE`, `CP_IB2_BASE/DWORDS/REM_SIZE`, `CP_ROQ_AVAIL_RB/IB1/
+   IB2/MRB` (REM bits 16-31) and `CP_ROQ_IB1_STATUS` (RPTR/WPTR). `CP_MEQ_AVAIL`/`CP_CSQ_AVAIL`/`CP_STAT` are the
+   a3xx/a5xx register map (0x1d7/0x1d9); on an A6xx the same state is the ROQ/CSQ status registers printed, and the
+   line says so rather than reading an undecoded CP address.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1 gpu_wc=0 gpu_ib_chunks=1`, then `gl_test`. Look for the chunk line, then either `fence 1 DONE`
+(all chunks ran: the large IB's later fetches were the problem) or the STALL's `ring tail` + `the fence event ...
+the LAST packet in the ring` (the CP is not executing the tail) / `NOT at its end` (the ring write is the bug).
+
+## 2026-11-29 (gpu2) - GPU: every client BO cleaned and checked before the ring; an invalidate after the IBs
+
+The reset-and-retry build measured on the phone: `the retry parked too (fence 2, word 0, IB1 0x20468000 rem 1288)`,
+`CP fault 0`, `CP int 0`, `status 0xe51005`, and every page the CP fetches translated. A reset does not clear it, so
+it is state the submission brings, not the CP's tables.
+
+1. **Pre-submit pass over every live buffer of the client**, in `HakiosGPUUserClient::cleanForSubmit()` (called from
+   `submit()` before `hakios_gpu_submit_in`, i.e. before the ring): `hakios_gpu_to_memory(b->kernel, b->size)` (dc
+   civac + barrier) for each buffer, not only the ones this submission names (a shader/state/descriptor BO mapped
+   earlier is never in `MSM_SUBMIT_CMD_BUF`), and `hakios_gpu_space_covers()` over each buffer's pages. Loud:
+   `adreno: loud: submission N: cleaned K buffers (M MiB) and invalidated them before the ring; U with an unmapped
+   page, S IB(s) past a buffer's end`. A buffer with a page missing prints the buffer and the page.
+2. **`CP_EVENT_WRITE CACHE_INVALIDATE` after the IBs** and before the completion fence packet (ring reservation goes
+   from 20 to 22 words without the table update, 31 to 33 with it); the pre-IB one inside the table-update block stays.
+3. **Read of each IB's first 4 KiB for `CP_INDIRECT_BUFFER`**: a target that is not inside any of this client's
+   buffers, or that runs past its end (`IB touches 0x… beyond buffer end 0x…`), is printed; the scan is bounded to the
+   dwords actually inside the host buffer, so a short IB can never be read past its memory.
+4. **`gpu_wc=0`**: client GEM buffers are allocated without `kIOMapWriteCombineCache` (the reference's
+   `native_adreno_wc_enabled=0`); default 1 keeps today's write-combined allocation. The mode is printed once:
+   `client buffers are write-combined (gpu_wc=1, gpu_cached=0)` or `cacheable`.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1 gpu_wc=0`, then `gl_test`. Look for `client buffers are cacheable (gpu_wc=0, ...)`, the
+`submission N: cleaned K buffers (M MiB) ...` line with `0 with an unmapped page, 0 IB(s) past a buffer's end` (the
+answer to "is a BO short or stale"), then the STALL and retry verdict. If it still parks with everything mapped and
+cleaned, the IB bytes and the engine state (not the BOs) are what is left.
+
+## 2026-11-29 (gpu2) - GPU: one reset-and-retry of a parked client IB, and the first byte-level IB diff
+
+Measured: the client submission parses and the CP starts it (`RPTR 144, WPTR 158`, then `IB1 0x20488000 dwords 1736
+rem 904`, `status 0xe51005`, `CP fault 0`, `CP int 0`); the pipeline parks with no fault. The probe's own 2D draws
+work every boot, so the difference is not the ring or the CP's tables.
+
+1. **Reset and retry, once per submission.** `hakios_gpu_recover()`'s reset was split into `gpu_core_restart(release,
+   ...)`: the same KGSL-order GMU/core/GX reset and wake, but a retry passes `release=false`, so the fence word is not
+   moved (a recovery moves it, which would make the client's wait "succeed" with zeros) and the space is not blamed.
+   `gpu_park_retry()`, called from `hakios_gpu_stall()`, retries only when: the core is running, the word has not
+   advanced, `CP_HW_FAULT == 0 && CP_INTERRUPT_STATUS == 0`, the IB record is this submission's (`cp_ib_fence`), and
+   this fence has not been retried before. It resubmits the same command buffers with a new fence and waits up to 1 s:
+   `adreno: gpu: the first submission parked with no fault; reset and retry`, then `... the retry drew (fence N, ...)`
+   or `... the retry parked too (fence N, word ..., IB1 ... rem ...)`. A submission that faulted prints `... stalled
+   with a fault (CP fault ..., CP int ...): not retried`.
+2. **IB byte comparison.** `iokit/Kernel/hakios.gpu.cpp` keeps the first 4 KiB of the last four client IBs with the
+   fence each was submitted as (`gIbHistory`). On a stall (`hakios_gpu_ib_compare()`, loud) it prints the parked IB's
+   first 32 dwords, then the first differing byte against the newest IB whose fence completed:
+   `first difference at +0x40 (dword 16): parked 00 00 00 00 | completed 41 00 00 00; that dword is CP_... (packet at
+   dword 15, 4 words)`. Identical bytes print `the IB is IDENTICAL to the one that completed (submission N, B bytes
+   compared): the command content is not the difference -- engine state is`. With no completed client IB it says so.
+
+Boot: `adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1
+gpu_rptr_shadow=1` (drop `gpu_rptr_shadow` if step 20 regressed on that boot), then `gl_test`. Look for the STALL
+line, `CP fetch pages: ... every page ... translated`, the IB `first 32 dwords` and the diff/identical line, then
+`the first submission parked with no fault; reset and retry` and `the retry drew` (a frame may then land on the
+client's next wait) or `the retry parked too` (engine state, not the IB: the next thing to compare is the register
+state at the park).
+
+## 2026-11-29 (gpu2) - GPU: the CP's translation state, the writeback address, and the fence page
+
+The probe's step-20 fault with `CP_RB_CNTL.NO_UPDATE` (bit 27) cleared -- `THE SMMU REFUSED the 3D core: status
+0x80000402, address 0, syndrome 0x20032` -- is a **write to IOVA 0**, not the CP's fetch: with the bit clear the
+microcode copies its read pointer to `CP_RB_RPTR_ADDR` (0x0804/0x0805), which this driver never programmed, so it
+was 0:0. That is also why NO_UPDATE hid it (no writeback, no fault) and why the same shape shows up later: the
+repeated-submission fix everyone uses (FFT-infra/Adreno650: "Submit failures 2480 -> 0") is *both* halves -- bit 27
+off **and** the writeback address mapped, read back from memory instead of the register.
+
+What this round adds (`hakios-port/kernel/bsd/dev/hakios.adreno.c`):
+
+- `cp_rptr()`: every bookkeeping read of the CP's read position (room, drain, kick, hung, logs) now goes through one
+  function that reads the register, or the memory shadow when `gpu_rptr_shadow=1`.
+- `cp_rptr_shadow_enable(seed)`, called from `step_core_start()` at every CP start (boot **and** wake, since GX power
+  loses both registers): writes `CP_RB_RPTR_ADDR = CORE_SCRATCH_ADDRESS + 0x50`, clears bit 27, seeds the shadow with
+  the ring's end the core is known to have reached. Off by default (`gpu_rptr_shadow=0`), because it changes the boot
+  probe's step 20 as well -- that is the experiment.
+- `cp_translation_dump()`: on the first client submission (and in `hakios_gpu_stall()`, which prints once per stalled
+  fence **without** loud), the SMMU context (`SCTLR/TCR/TTBR0/FSR/FAR/FSYNR0/TCR2`), the global `gsCR0/SMR0/S2CR0`, the
+  CP's `CP_RB_BASE/CNTL/RPTR/RPTR_ADDR`, the SQE base and IB1, and a hand walk (L1 1 GiB -> L2 2 MiB -> L3 4 KiB; no
+  L0 at 39 bits) of every 4 KiB page the CP can fetch for the ring, the microcode, the scratch page and each IB, plus
+  the page past each buffer's end. One always-printed verdict line ends in `every page the CP can fetch is translated`
+  or `FIRST NOT PRESENT <addr>`. If NO_UPDATE is clear with a 0 writeback address it says so.
+- The ring and the microcode each get one extra zeroed page after their last (`CORE_RING_SIZE + 4096`,
+  `size - 4 + 4096`), mapped in every space, so a chunk fetch that starts in the last page cannot fault; `RING_WORDS`
+  is unchanged.
+- Fence coherence (ios-guacamole ios16): the fence page is cleaned before every kick (`gpu_submit()` and the ring
+  hand-back); reads already invalidate it in `hakios_gpu_done()`.
+- `gpu_submit()` refuses to leave NO_UPDATE clear with an unprogrammed writeback address (puts the bit back, one line).
+
+Boot command for the experiment:
+
+```
+adreno=22 adreno_keep=1 adreno_loud=1 gpu_irq=1 gpu_recover=1 gpu_spaces=1 gpu_table_update=1 gpu_rptr_shadow=1
+```
+
+Look for: `adreno: gpu: the CP copies its read position to 0x1200050 (starts at 0; ...)`, then
+`adreno: 20: the 3D core has done it (ring read up to N)` from the shadow; at the first client submission
+`adreno: the first client submission: CP fetch pages: TTBR0 ... ring ...: N/N pages ...; every page the CP can fetch
+is translated`; a second `gl_test` should complete with `fence 2 DONE`. If instead `FIRST NOT PRESENT 0x...` appears,
+that address is the page to map next. If step 20 fails with the same address-0 fault, the writeback was not
+programmed/translated and the boot arg must go back to 0.
+
+## 2026-11-29 (gpu2) - GPU: where the picture lands on the panel (and the console on top of it)
+
+The panel copy (`MiniIOMobileFramebufferShow()`, `hakios-port/adapter/hakios_gpu_adapter.c`) was a plain
+row-for-row copy: source row y -> panel row y, top to top, **no Y flip**, source pitch = the caller's
+`rowBytes`, destination pitch = `vinfo.v_rowbytes` (4320), no source or destination offset, height clipped to
+2400. The `row 4352 -> 4320` line in the boot log is step 22's own 2D surface (`TARGET_ROW = 4352`), not
+`gl_test`; `gl_test` copies a packed, already flipped 4320-pitch `shown` buffer, so its panel picture is the
+readback's rows reversed by the test itself. A white pixel in the readback at GL row 2 (the test's "corner")
+therefore appears at panel row 2397 -- **the artefacts at the bottom are the GPU's actual output, displayed
+faithfully**, not a misplaced copy.
+
+New: `panel_stats=1` (on by default with `adreno_loud=1`) scans the source and the panel framebuffer at
+`vinfo.v_baseaddr` (phys 0x9c000000, 1080x2400, 4320) after every copy (first, then every 5 s) and prints,
+for each, the first/last non-black row, the count per 100-row band, the four corner pixels, and how many
+copied rows the console has since repainted (it draws into the same framebuffer; the `0x7f -> 0` line used
+to print after the copy, i.e. text on the picture). `0x7f` SHOW now carries `pad` as flags: bit 0 = the
+source is bottom-up (a GL surface as it lies), and the rows a shorter picture does not cover are cleared so
+the console's old text cannot remain at the bottom. The copy logs every distinct geometry, so step 22's
+4352 and a test's 4320 are both visible. `gl_test` prints the same histogram for its `shown` buffer.
+
+Expected on the next boot (first `gl_test`): `panel stats: source 1080x2400 row 4320: rows ...` and
+`panel after` the same rows and bands as the source, `0 of the 2400 copied rows differ` (if the log was
+quiet); a correct picture has bands non-zero where the triangle is (not all in band 0 or band 23).
+
 ## 2026-11-29 (gpu2) - GPU: hand the CP back to the shared tables before a client's are recycled
 
 Measured state: with `gpu_spaces=1 gpu_table_update=1` the **first** client
@@ -2642,3 +2874,26 @@ reference's SpringBoard/backboardd composite through its own EAGLContext on Mesa
 for installed apps. The compositor path is GLES, so the submit stall still gates the UI. Also, Wi-Fi
 on alioth is solved on the HakiOS stack (ath11k/LinuxKPI, 5 GHz); the UniXNU alioth "no Wi-Fi" is a
 different stack failing at PCIe DBI step 10 with ath12k, not a chip limit.
+
+## 2026-11-29 (research): repeated submissions — who hit it, and the fixes we can copy
+
+Read-only survey of the tracked trees for our per-client-SMMU symptom (first submit draws,
+later submits stall with `CP int 0`, fence never lands, ~2.1 s waits). Sources cloned into
+`/tmp/opencode/rr`, branches and commits pinned. Full table, quotes with file:line, the six
+questions and six ranked patches: `docs/reference-repeated-submits.md`.
+
+Only **FFT-infra/Adreno650** (`alioth-ring`, `70771a7`) reproduced it on the same A650
+(`0x06050002`) and fixed it: (1) `CP_RB_CNTL.NO_UPDATE` **off** and read the RPTR shadow
+("every submission after the first returned kIOReturnBusy", Submit failures 2480 -> 0);
+(2) the `a6xx_set_pagetable` entry **only when the context changes**, never per submit
+("sending the SRAM wait every time … parked the first self-test round"). Linux confirms the
+same early return (`a6xx_gpu.c:244-245`). `UniXNU-alioth` saw the same observable (first
+client IB fetched, never retires, `fsr 400` = no fault) but its cause was an unmapped 16 MiB
+GMEM range and secure mode, not table lifetime. `ios-guacamole` repeats submits fine on one
+shared space (fence 2, then fence 3) and its only related bug was a stale cached zero in the
+fence page. `ios-apollo` avoids per-client spaces on purpose; `AdrenoMetal` is A740.
+
+Recommendation to try first: **quarantine** — never `bzero`/recycle a space the CP has been
+switched to (alioth's "its tables stay, for good" fallback), then stop re-emitting
+`CP_SMMU_TABLE_UPDATE` when the space is unchanged and put `CP_WAIT_FOR_IDLE` in front of a
+real switch. `ring_core_space_return()` is then not needed for the free path.

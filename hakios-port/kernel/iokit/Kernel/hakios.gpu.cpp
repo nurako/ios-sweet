@@ -78,11 +78,14 @@ uint32_t hakios_gpu_last(void);
 uint32_t hakios_gpu_fence_word(void);
 uint32_t hakios_gpu_space_context(void *space);
 uint64_t hakios_gpu_space_root(void *space);
+bool hakios_gpu_space_covers(void * space, uint64_t address, uint64_t size, uint64_t * missing);
 uint32_t hakios_gpu_ring_rptr(void);
 uint32_t hakios_gpu_ib_rem(void);
 uint32_t hakios_gpu_roq_ib1(void);
 uint64_t hakios_gpu_ib_base(void);
 void hakios_gpu_state(const char * why, uint32_t fence);
+void hakios_gpu_stall(uint32_t fence);
+void hakios_gpu_ib_compare(uint32_t fence);      /* the parked IB's bytes against the last one that completed */
 void hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr);
 void hakios_gpu_ib_dump(const char *why);       /* defined below, called from bsd/dev/hakios.adreno.c */
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -92,6 +95,7 @@ int hakios_gpu_sleep(void);
 bool hakios_gpu_wake(void);
 bool hakios_gpu_hung(void);
 bool hakios_gpu_recover(void);
+bool hakios_gpu_watchdog(void);                 /* (5 s, ios-apollo 0174): the always-on park watchdog */
 bool hakios_gpu_fence_failed(uint32_t fence);
 bool hakios_gpu_space_faulted(void * space);
 void hakios_gpu_test_hang(void);
@@ -100,7 +104,8 @@ extern volatile bool hakios_screen_off;         /* bsd/dev/hakios.cpufreq.c */
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
 void hakios_gpu_screen(bool on);
-void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
+void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes,
+    uint32_t flags);
 }
 
 /* Linux's include/uapi/drm/msm_drm.h and drm.h: the requests' numbers and structures. */
@@ -215,13 +220,36 @@ struct hakios_show {
 
 /* boot-arg adreno_loud=1: one line per user-client request and per fence wait/completion (the userland bring-up) */
 static TUNABLE(uint32_t, gGPULoud, "adreno_loud", 0);
+/* boot-arg gpu_wc=0: client buffers are not write-combined (the reference's native_adreno_wc_enabled=0) */
+static TUNABLE(uint32_t, gGPUWC, "gpu_wc", 1);
+/* boot-arg gpu_ib_chunks=1: a client IB is handed over as 1 KiB-sized CP_INDIRECT_BUFFER chunks (the chunk experiment) */
+static TUNABLE(uint32_t, gGPUChunks, "gpu_ib_chunks", 0);
 #define GPU_LOUD(...) do { if (gGPULoud) { IOLog(__VA_ARGS__); } } while (0)
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
+static uint32_t gPanelShows;                    /* 0x7f SHOWs: only the first two are logged (the console paints the panel) */
 static const uint8_t * gLastIb;                  /* the last submission's first non-empty IB, for the hang dump */
 static uint32_t gLastIbWords;
 static uint64_t gLastIbAddress;                 /* ... and its GPU address, against the CP's CP_IB1_BASE */
+
+/*
+ * The first 4 KiB of the last four client IBs, with the submission each was given to. A parked IB is then compared byte
+ * for byte with the last one whose fence completed: identical bytes move the blame from the command content to engine
+ * state; a difference names the dword and the packet it is in. (A client IB is all the kernel sees of a draw; the driver
+ * has never compared a good one with a parked one.)
+ */
+#define IB_HISTORY              4
+#define IB_KEEP                 4096
+struct ib_history_entry {
+	uint64_t address;                       /* the IB's GPU address */
+	uint32_t words;                         /* its length */
+	uint32_t fence;                         /* the submission it was given to (0: not taken) */
+	uint32_t bytes;                         /* how many bytes of it were copied */
+	uint8_t copy[IB_KEEP];
+};
+static struct ib_history_entry gIbHistory[IB_HISTORY];
+static uint32_t gIbNext;                        /* where the next IB is recorded */
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 
 /* The command processor's opcodes that a hung draw is likely to stop on (adreno_pm4.xml). */
@@ -319,6 +347,114 @@ hakios_gpu_ib_dump(const char *why)
 			IOLog("HakiosGPU: loud:   the packet at IB dword %u is %s (opcode 0x%x, %u words, 0x%08x)\n", hdrAt,
 			    cpOpcodeName((hdr >> 16) & 0x7f), (hdr >> 16) & 0x7f, hdr & 0x3fff, hdr);
 		}
+	}
+}
+
+/*
+ * The packet that contains dword `at` of an IB (its first dword, its length, and the opcode name where it starts).
+ * PM4 in an IB: a type-7 header carries (opcode << 16) | size; a type-4 header carries (register << 8) | count.
+ */
+static void
+ibPacketAt(const uint32_t *ib, uint32_t dwords, uint32_t at, uint32_t *start, uint32_t *len, const char **name)
+{
+	uint32_t pc = 0;
+
+	*start = at;
+	*len = 1;
+	*name = "?";
+	while (pc < dwords) {
+		uint32_t hdr = ib[pc], size;
+
+		if ((hdr >> 28) == 7) {
+			size = (hdr & 0x3fff) + 1;
+		} else if ((hdr >> 28) == 4) {
+			size = (hdr & 0x7f) + 1;
+		} else {
+			break;                  /* (not a packet header: the caller names the bare dword) */
+		}
+		if (at < pc + size) {
+			*start = pc;
+			*len = size;
+			*name = (hdr >> 28) == 7 ? cpOpcodeName((hdr >> 16) & 0x7f) : "a type-4 register write";
+			return;
+		}
+		pc += size;
+	}
+}
+
+/*
+ * The parked IB against the last one that completed (loud): the parked IB's first 32 dwords, then the first byte that
+ * differs, the dword it is in and the packet there -- or the statement that the bytes are identical, which moves the
+ * blame from the command content to engine state. Called from hakios_gpu_stall(), under gGPULock.
+ */
+void
+hakios_gpu_ib_compare(uint32_t fence)
+{
+	int parked = -1, good = -1;
+
+	if (!gGPULoud) {
+		return;
+	}
+	for (uint32_t k = 0; k < IB_HISTORY; k++) {
+		uint32_t i = (gIbNext + IB_HISTORY - 1 - k) % IB_HISTORY;
+
+		if (gIbHistory[i].fence == 0) {
+			continue;
+		}
+		if (parked < 0 && gIbHistory[i].fence == fence) {
+			parked = (int)i;
+		}
+		if (good < 0 && hakios_gpu_done(gIbHistory[i].fence)) {
+			good = (int)i;
+		}
+	}
+	if (parked < 0) {
+		IOLog("HakiosGPU: loud: no client IB kept for submission %u (the last kept is %u)\n", fence,
+		    gIbHistory[(gIbNext + IB_HISTORY - 1) % IB_HISTORY].fence);
+		return;
+	}
+	{
+		uint32_t dwords = MIN(gIbHistory[parked].words, 32u);
+
+		IOLog("HakiosGPU: loud: submission %u: IB at 0x%llx, %u words; first %u dwords:", fence,
+		    (unsigned long long)gIbHistory[parked].address, gIbHistory[parked].words, dwords);
+		for (uint32_t k = 0; k < dwords; k++) {
+			IOLog(" %02x%02x%02x%02x", gIbHistory[parked].copy[4 * k + 3], gIbHistory[parked].copy[4 * k + 2],
+			    gIbHistory[parked].copy[4 * k + 1], gIbHistory[parked].copy[4 * k]);
+		}
+		IOLog("%s\n", dwords < gIbHistory[parked].words ? " ..." : "");
+	}
+	if (good < 0) {
+		IOLog("HakiosGPU: loud: submission %u: no client IB has completed yet, so there is none to compare it with\n", fence);
+		return;
+	}
+	if (good == parked) {
+		IOLog("HakiosGPU: loud: submission %u: the last IB that completed is this one: nothing to compare\n", fence);
+		return;
+	}
+	{
+		uint32_t bytes = MIN(gIbHistory[parked].bytes, gIbHistory[good].bytes), k, dword;
+		const uint32_t *ib = (const uint32_t *)gIbHistory[parked].copy;
+		uint32_t dwords = gIbHistory[parked].bytes / 4, start, len;
+		const char *name;
+
+		for (k = 0; k < bytes && gIbHistory[parked].copy[k] == gIbHistory[good].copy[k]; k++) {
+		}
+		if (k == bytes) {
+			IOLog("HakiosGPU: loud: submission %u: the IB is IDENTICAL to the one that completed (submission %u, "
+			    "%u bytes compared): the command content is not the difference -- engine state is\n", fence,
+			    gIbHistory[good].fence, bytes);
+			return;
+		}
+		dword = k / 4;
+		ibPacketAt(ib, dwords, dword, &start, &len, &name);
+		IOLog("HakiosGPU: loud: submission %u: first difference at +0x%x (dword %u): parked %02x %02x %02x %02x | "
+		    "completed %02x %02x %02x %02x; that dword is %s%s (packet at dword %u, %u words)\n", fence, k, dword,
+		    gIbHistory[parked].copy[4 * dword], gIbHistory[parked].copy[4 * dword + 1],
+		    gIbHistory[parked].copy[4 * dword + 2], gIbHistory[parked].copy[4 * dword + 3],
+		    gIbHistory[good].copy[4 * dword], gIbHistory[good].copy[4 * dword + 1],
+		    gIbHistory[good].copy[4 * dword + 2], gIbHistory[good].copy[4 * dword + 3],
+		    dword == start ? "" : "inside the packet ", name, start, len);
 	}
 }
 
@@ -572,9 +708,13 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		delay_for_interval(again, NSEC_PER_USEC);
 		IOLockLock(gGPULock);
 	}
-	if (milliseconds >= 1000 && (!gGPUReported || gGPULoud)) {
-		gGPUReported = true;
-		hakios_gpu_report("no answer");
+	if (milliseconds >= 1000) {
+		/* (the fault lines, always and once per stalled fence: the word, the CP's pointers and the page walk) */
+		hakios_gpu_stall(fence);
+		if (!gGPUReported || gGPULoud) {
+			gGPUReported = true;
+			hakios_gpu_report("no answer");
+		}
 	}
 	if (gGPULoud) {
 		uint64_t ns;
@@ -762,6 +902,10 @@ gpuWatchWork(thread_call_param_t, thread_call_param_t)
 	uint64_t deadline;
 
 	IOLockLock(gGPULock);
+	/* (the 5 s park watchdog first: it is cheap and keeps the core's power on; then the 2 s stillness recovery) */
+	if (hakios_gpu_watchdog()) {
+		gGPUReported = false;
+	}
 	bool hung = hakios_gpu_hung();
 	if (gGPULoud && hung) {
 		IOLog("HakiosGPU: loud: watch: a submission is outstanding and the GPU has not moved for 2 s; recovering\n");
@@ -843,14 +987,19 @@ HakiosGPUStart(void)
 		gGPUWakeCall = thread_call_allocate_with_options(gpuWakeWork, NULL, THREAD_CALL_PRIORITY_HIGH, 0);
 		IOLog("HakiosGPU: the GPU sleeps while the screen is off (gpu_sleep=1)\n");
 	}
-	uint32_t recover = 0, testHang = 0;
-	if (gGPULock != NULL && PE_parse_boot_argn("gpu_recover", &recover, sizeof(recover)) && recover != 0) {
+	/*
+	 * The watch is always on (ios-apollo's xnu 0174): a submission not done after 5 s is reset in place, and a GPU that
+	 * has not moved for 2 s is recovered; gpu_recover=0 turns all of it off for an A/B boot.
+	 */
+	uint32_t recover = 1, testHang = 0;
+	PE_parse_boot_argn("gpu_recover", &recover, sizeof(recover));
+	if (gGPULock != NULL && recover != 0) {
 		uint64_t deadline;
 
 		gGPUWatchCall = thread_call_allocate_with_options(gpuWatchWork, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
 		clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(gGPUWatchCall, deadline);
-		IOLog("HakiosGPU: a hung GPU is brought back (gpu_recover=1)\n");
+		IOLog("HakiosGPU: a hung GPU is brought back (gpu_recover=1; gpu_recover=0 turns this off)\n");
 		if (PE_parse_boot_argn("gpu_test_hang", &testHang, sizeof(testHang)) && testHang != 0) {
 			gGPUTestHangCall = thread_call_allocate_with_options(gpuTestHangWork, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
 			clock_interval_to_deadline(testHang, kSecondScale, &deadline);
@@ -1017,6 +1166,9 @@ class HakiosGPUUserClient : public IOUserClient
 	void *                  fSpace;                 /* its own GPU address space; NULL (gpu_spaces=0): the shared one */
 
 	struct gpu_buffer * buffer(uint32_t handle);
+	struct gpu_buffer * bufferFor(uint64_t address);
+	void cleanForSubmit(void * space, const uint64_t * addresses, const uint32_t * words, uint32_t count,
+	    uint32_t * cleaned, uint64_t * bytes, uint32_t * unmapped, uint32_t * shortIbs);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags,
 	    bool scanout, uint32_t * handle);
 	void freeBuffer(struct gpu_buffer * b);
@@ -1201,6 +1353,183 @@ HakiosGPUUserClient::free(void)
 		fBuffers = NULL;
 	}
 	IOUserClient::free();
+}
+
+/* The live buffer of this client whose [address, address + size) lies inside it, or NULL. */
+struct gpu_buffer *
+HakiosGPUUserClient::bufferFor(uint64_t address)
+{
+	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+		struct gpu_buffer * b = &fBuffers[i];
+
+		if (b->memory != NULL && address >= b->address && address < b->address + b->size) {
+			return b;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * The pre-submit pass (2026-11-29: the client IB parks in HLSQ/SP with no fault). Two things can make a buffer the
+ * IB names unreadable to the GPU even though the command stream is right: its bytes are still in this processor's
+ * cache (the submit only pushed the buffers it named), or its pages are not in the client's tables at all. So every
+ * LIVE buffer of this client is cleaned and invalidated here, not only those the submission names, and every page of
+ * each is walked. The first 4 KiB of each IB is then read for CP_INDIRECT_BUFFER: a target that is not inside a
+ * buffer of this client, or that runs past its end, is printed -- that is the "the IB touches more than the buffer
+ * holds" case. Loud: one summary line, and at most 8 of each finding.
+ */
+void
+HakiosGPUUserClient::cleanForSubmit(void * space, const uint64_t * addresses, const uint32_t * words, uint32_t count,
+    uint32_t * cleaned, uint64_t * bytes, uint32_t * unmapped, uint32_t * shortIbs)
+{
+	*cleaned = 0;
+	*bytes = 0;
+	*unmapped = 0;
+	*shortIbs = 0;
+	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+		struct gpu_buffer * b = &fBuffers[i];
+		uint64_t missing = 0;
+
+		if (b->memory == NULL || b->size == 0) {
+			continue;
+		}
+		if (b->kernel != NULL) {
+			/* (dc civac over the kernel view: the same physical lines the GPU reads, then a barrier) */
+			hakios_gpu_to_memory(b->kernel, b->size);
+			(*cleaned)++;
+			*bytes += b->size;
+		}
+		if (!hakios_gpu_space_covers(space, b->address, b->size, &missing)) {
+			if (*unmapped < 8) {
+				GPU_LOUD("HakiosGPU: loud: buffer %u at 0x%llx, %llu bytes: page 0x%llx is NOT mapped in this "
+				    "client's space\n", i + 1, (unsigned long long) b->address, (unsigned long long) b->size,
+				    (unsigned long long) missing);
+			}
+			(*unmapped)++;
+		}
+	}
+	for (uint32_t c = 0; c < count; c++) {
+		uint64_t span = (uint64_t) words[c] * 4, atEnd;
+		struct gpu_buffer * host = bufferFor(addresses[c]);
+		uint32_t dwords = MIN(words[c], 1024u);
+		const uint32_t * ib;
+		uint64_t missing = 0;
+
+		if (host == NULL) {
+			GPU_LOUD("HakiosGPU: loud: IB %u at 0x%llx, %u words: not inside any of this client's buffers\n", c,
+			    (unsigned long long) addresses[c], words[c]);
+			continue;
+		}
+		atEnd = addresses[c] + span;
+		if (atEnd > host->address + host->size) {
+			if (*shortIbs < 8) {
+				GPU_LOUD("HakiosGPU: loud: IB touches 0x%llx beyond buffer end 0x%llx (buffer at 0x%llx, %llu "
+				    "bytes)\n", (unsigned long long) atEnd,
+				    (unsigned long long) (host->address + host->size), (unsigned long long) host->address,
+				    (unsigned long long) host->size);
+			}
+			(*shortIbs)++;
+		}
+		if (!hakios_gpu_space_covers(space, addresses[c], span, &missing)) {
+			GPU_LOUD("HakiosGPU: loud: IB at 0x%llx: page 0x%llx is NOT mapped in this client's space\n",
+			    (unsigned long long) addresses[c], (unsigned long long) missing);
+		}
+		if (host->kernel == NULL) {
+			continue;
+		}
+		/* (only dwords that are inside the buffer: a short IB is reported above, never read past its memory) */
+		dwords = MIN(dwords, (uint32_t)((host->address + host->size - addresses[c]) / 4));
+		ib = (const uint32_t *)(host->kernel + (addresses[c] - host->address));
+		for (uint32_t k = 0; k + 3 < dwords; k++) {
+			uint32_t hdr = ib[k];
+
+			if ((hdr >> 28) != 7 || ((hdr >> 16) & 0x7f) != 0x3f || (hdr & 0x3fff) != 3) {
+				continue;
+			}
+			{
+				uint64_t target = (uint64_t) ib[k + 1] | (uint64_t) ib[k + 2] << 32;
+				uint32_t twords = ib[k + 3];
+				struct gpu_buffer * home = bufferFor(target);
+
+				if (home == NULL) {
+					GPU_LOUD("HakiosGPU: loud: IB %u +0x%x: CP_INDIRECT_BUFFER to 0x%llx, %u words: not inside any "
+					    "of this client's buffers\n", c, k * 4, (unsigned long long) target, twords);
+				} else if (target + (uint64_t) twords * 4 > home->address + home->size) {
+					if (*shortIbs < 8) {
+						GPU_LOUD("HakiosGPU: loud: IB touches 0x%llx beyond buffer end 0x%llx (chained "
+						    "CP_INDIRECT_BUFFER at IB %u +0x%x)\n",
+						    (unsigned long long) (target + (uint64_t) twords * 4),
+						    (unsigned long long) (home->address + home->size), c, k * 4);
+					}
+					(*shortIbs)++;
+				}
+			}
+			k += 3;
+		}
+	}
+}
+
+/*
+ * One client IB as chunks of at most `max` dwords (a 1 KiB CP fetch), each starting on a PM4 packet boundary so every
+ * chunk is a valid command buffer on its own. A packet longer than the target is a chunk by itself. Returns how many
+ * dwords were covered (the caller falls back to the whole IB if that is not all of them).
+ */
+static uint32_t
+chunkIb(struct gpu_buffer * host, uint64_t address, uint32_t dwords, uint64_t * xa, uint32_t * xw, uint32_t * n,
+    uint32_t maxChunks, uint32_t * largest)
+{
+	const uint32_t * ib = host != NULL && host->kernel != NULL ?
+	    (const uint32_t *)(host->kernel + (address - host->address)) : NULL;
+	uint32_t start = 0;
+
+	if (dwords == 0) {
+		return 0;
+	}
+	if (ib == NULL) {
+		if (*n < maxChunks) {
+			xa[*n] = address;
+			xw[*n] = dwords;
+			(*n)++;
+		}
+		return dwords;
+	}
+	while (start < dwords) {
+		uint32_t pc = start, end = start;
+
+		if (*n == maxChunks) {
+			break;                  /* (the caller sees start < dwords and uses the whole IB) */
+		}
+		while (pc < dwords) {
+			uint32_t hdr = ib[pc], size;
+
+			if ((hdr >> 28) == 7) {
+				size = (hdr & 0x3fff) + 1;
+			} else if ((hdr >> 28) == 4) {
+				size = (hdr & 0x7f) + 1;
+			} else {
+				size = 1;
+			}
+			if (size > dwords - pc) {
+				size = dwords - pc;     /* (a truncated last packet: take what is there) */
+			}
+			if (end != start && pc + size > start + 256) {
+				break;                  /* (the 1 KiB target; whole packets only) */
+			}
+			pc += size;
+			end = pc;
+		}
+		if (end == start) {
+			end = MIN(start + 256, dwords); /* (one packet longer than the target) */
+		}
+		xa[*n] = address + (uint64_t) start * 4;
+		xw[*n] = end - start;
+		if (end - start > *largest) {
+			*largest = end - start;
+		}
+		(*n)++;
+		start = end;
+	}
+	return start;
 }
 
 struct gpu_buffer *
@@ -1437,7 +1766,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	}
 	/* (the memory comes zeroed, and making it write-combined pushes the zeroes out of the cache) */
 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
-	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+	    (gGPUCached || !gGPUWC ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
 	if (memory == NULL) {
 		/*
 		 * No room in the kernel's range for big data buffers (not no memory: 2026-11-03 00:01 it was refused with 3 GB
@@ -1455,7 +1784,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		IOLockUnlock(gGPULock);
 		if (kept != 0) {
 			memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
-			    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+			    (gGPUCached || !gGPUWC ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
 		}
 		if (refused < 8 || refused % 100 == 0) {
 			hakios_data_range(&range, &taken, &hole);
@@ -1478,6 +1807,15 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	if (b != NULL) {
 		b->memory = memory;
 		b->kernel = (uint8_t *) memory->getBytesNoCopy();
+		{
+			static bool saidMode;
+
+			if (!saidMode) {
+				saidMode = true;
+				GPU_LOUD("HakiosGPU: loud: client buffers are %s (gpu_wc=%u, gpu_cached=%u)\n",
+				    gGPUCached || !gGPUWC ? "cacheable" : "write-combined", (unsigned)gGPUWC, gGPUCached ? 1 : 0);
+			}
+		}
 		GPU_LOUD("HakiosGPU: loud: GEM buffer %u: %llu bytes, descriptor flags %#x, direction %#x, length %llu, %s\n",
 		    request->handle, (unsigned long long) size, memory->getFlags(), memory->getDirection(),
 		    (unsigned long long) memory->getLength(), b->kernel != NULL ? "kernel view present" : "NO KERNEL VIEW");
@@ -1668,7 +2006,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	struct msm_gem_submit_bo * bos = NULL;
 	struct msm_gem_submit_cmd * cmds = NULL;
 	uint64_t addresses[GPU_SUBMIT_CMDS];
-	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+	uint32_t words[GPU_SUBMIT_CMDS], count = 0, histFirst = 0, histAdded = 0;
 	uint64_t began, nanos, again, pushed = 0;
 	IOReturn ret = kIOReturnBadArgument;
 
@@ -1835,6 +2173,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	gLastIb = NULL;
 	gLastIbWords = 0;
 	gLastIbAddress = 0;
+	histFirst = gIbNext;
+	histAdded = 0;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
 
@@ -1858,6 +2198,19 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			gLastIb = b->kernel + cmds[i].submit_offset;
 			gLastIbWords = cmds[i].size / 4;
 			gLastIbAddress = b->address + cmds[i].submit_offset;
+		}
+		/* (the bytes, for the stall's comparison with the last IB that completed) */
+		if (b->kernel != NULL && cmds[i].size != 0) {
+			uint32_t keep = MIN((uint32_t) cmds[i].size, (uint32_t) IB_KEEP);
+			struct ib_history_entry * h = &gIbHistory[gIbNext];
+
+			h->address = b->address + cmds[i].submit_offset;
+			h->words = cmds[i].size / 4;
+			h->fence = 0;
+			h->bytes = keep;
+			memcpy(h->copy, b->kernel + cmds[i].submit_offset, keep);
+			gIbNext = (gIbNext + 1) % IB_HISTORY;
+			histAdded++;
 		}
 	}
 	GPU_LOUD("HakiosGPU: loud: submit: client fence field %u, %u command buffers at", request->fence, count);
@@ -1909,7 +2262,53 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			}
 		}
 	}
-	request->fence = hakios_gpu_submit_in(fSpace, addresses, words, count);
+	{
+		uint32_t cCleaned = 0, cUnmapped = 0, cShort = 0;
+		uint64_t cBytes = 0;
+		const uint64_t * useAddr = addresses;
+		const uint32_t * useWords = words;
+		uint32_t useCount = count, chunks = 0, largest = 0;
+		bool chunked = false;
+
+		/* (every live buffer of this client, not only the ones this submission names) */
+		cleanForSubmit(fSpace, addresses, words, count, &cCleaned, &cBytes, &cUnmapped, &cShort);
+		if (gGPUChunks != 0 && count != 0) {
+			/*
+			 * gpu_ib_chunks=1 (the chunk experiment): the same command buffers as N CP_INDIRECT_BUFFER packets of at
+			 * most 256 dwords each, cut on PM4 packet boundaries. If a slice of the CP's 1 KiB fetch is what parks
+			 * the front end, these all run; if the first one parks too, chunking is not the cause.
+			 */
+			static uint64_t xAddr[64];        /* (the experiment's bound) */
+			static uint32_t xWords[64];
+			bool whole = true;
+
+			for (uint32_t i = 0; i < count && whole; i++) {
+				struct gpu_buffer * host = bufferFor(addresses[i]);
+				uint32_t before = chunks;
+
+				whole = chunkIb(host, addresses[i], words[i], xAddr, xWords, &chunks, 64,
+				    &largest) == words[i] && chunks != before;
+			}
+			if (whole && chunks != 0) {
+				useAddr = xAddr;
+				useWords = xWords;
+				useCount = chunks;
+				chunked = true;
+			}
+		}
+		request->fence = hakios_gpu_submit_in(fSpace, useAddr, useWords, useCount);
+		GPU_LOUD("HakiosGPU: loud: submission %u: cleaned %u buffers (%llu KiB) and invalidated them before the ring; "
+		    "%u with an unmapped page, %u IB(s) past a buffer's end\n", request->fence, cCleaned,
+		    (unsigned long long)(cBytes >> 10), cUnmapped, cShort);
+		if (gGPUChunks != 0) {
+			IOLog("adreno: loud: submission %u: %u chunk(s) of <=256 dwords (%u command buffer(s), largest %u "
+			    "dwords)%s\n", request->fence, useCount, count, largest,
+			    chunked ? "" : ": NOT chunked (would not fit 64)");
+		}
+	}
+	for (uint32_t k = 0; k < histAdded; k++) {
+		gIbHistory[(histFirst + k) % IB_HISTORY].fence = request->fence;
+	}
 	if (request->fence != 0) {
 		fLastFence = request->fence;
 	}
@@ -2073,6 +2472,7 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 {
 	uint64_t size = (uint64_t) request->rowBytes * request->height;
 	uint8_t * pixels;
+	uint32_t flags = request->pad;
 	IOReturn ret = kIOReturnSuccess;
 
 	if (request->width == 0 || request->width > 4096 || request->height == 0 || request->height > 4096 ||
@@ -2083,6 +2483,17 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 	if (size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
+	if ((flags & ~1u) != 0) {
+		GPU_LOUD("HakiosGPU: loud: panel copy flags %#x: only bit 0 (a bottom-up source) is used\n", flags);
+		flags &= 1u;
+	}
+	/*
+	 * The surface's own pitch and height, not a guess from its width: a GPU surface aligned to 64 bytes has
+	 * rowBytes 4352 for 1080 pixels (see TARGET_ROW in hakios.adreno.c), a packed CPU image 4320. show() hands
+	 * both through verbatim, and `flags & 1` says the rows are bottom-up (a GL render target as it lies).
+	 */
+	GPU_LOUD("HakiosGPU: loud: panel copy %ux%u, %u bytes a row%s (%llu bytes)\n", request->width, request->height,
+	    request->rowBytes, (flags & 1u) ? ", bottom-up" : ", top-down", (unsigned long long) size);
 	pixels = (uint8_t *) IOMallocData(size);
 	if (pixels == NULL) {
 		return kIOReturnNoMemory;
@@ -2092,9 +2503,10 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 		    (unsigned long long) request->pixels);
 		ret = kIOReturnVMError;
 	} else {
-		MiniIOMobileFramebufferShow(pixels, request->width, request->height, request->rowBytes);
+		MiniIOMobileFramebufferShow(pixels, request->width, request->height, request->rowBytes, flags);
 	}
 	IOFreeData(pixels, size);
+	gPanelShows++;
 	return ret;
 }
 
@@ -2241,8 +2653,10 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			IOLog("HakiosGPU: loud: request 0x7e SURFACE %u, handle %#x\n", r.surface.surface, r.surface.handle);
 			break;
 		case kHakiosShow:
-			IOLog("HakiosGPU: loud: request 0x7f SHOW %u x %u, %u bytes a row\n", r.show.width, r.show.height,
-			    r.show.rowBytes);
+			if (gPanelShows < 2) {
+				IOLog("HakiosGPU: loud: request 0x7f SHOW %u x %u, %u bytes a row, flags %#x\n", r.show.width,
+				    r.show.height, r.show.rowBytes, r.show.pad);
+			}
 			break;
 		default:
 			IOLog("HakiosGPU: loud: request %#x, %zu bytes\n", selector, size);
@@ -2284,7 +2698,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			ret = kIOReturnBadArgument;
 			break;
 		}
-		waitFence = b->fence;           /* (0: never submitted, therefore done -- not the world's last fence) */
+		/*
+		 * A buffer that has never been submitted has fence 0, which the primitive
+		 * reports as done -- so a read of a surface whose draw has not completed
+		 * would return at once (the "0 ms glFinish, zeros" we measured). The
+		 * reference waits on the last submission the GPU was given
+		 * (hakios_gpu_last()) in exactly this case; so do we.
+		 */
+		waitFence = b->fence != 0 ? b->fence : hakios_gpu_last();
 		if (!gpuWait(waitFence, patience)) {
 			/* (a blocking prep that timed out is ETIMEDOUT, as Linux's msm; only NOSYNC says EBUSY) */
 			ret = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? kIOReturnBusy : kIOReturnTimeout;
@@ -2389,6 +2810,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		} else if (selector == kHakiosSurface) {
 			IOLog("HakiosGPU: loud: request 0x7e -> %#x in %llu us: handle %u, %llu bytes\n", ret, ns / NSEC_PER_USEC,
 			    r.surface.handle, (unsigned long long) r.surface.size);
+		} else if (selector == kHakiosShow) {
+			/*
+			 * (a line printed after the copy is text the console draws ON the picture: the show loop repeats
+			 * five times a second, so the first two are enough to see the request and the result)
+			 */
+			if (gPanelShows < 2) {
+				IOLog("HakiosGPU: loud: request 0x7f -> %#x in %llu us\n", ret, ns / NSEC_PER_USEC);
+			}
 		} else {
 			IOLog("HakiosGPU: loud: request %#x -> %#x in %llu us\n", selector, ret, ns / NSEC_PER_USEC);
 		}

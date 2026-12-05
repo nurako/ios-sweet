@@ -132,6 +132,9 @@ extern void loader_log_putc(char c);
 extern void thread_set_thread_name(thread_t thread, const char *name);
 
 static int say(const char *format, ...) __printflike(1, 2);
+static void cp_rptr_shadow_enable(uint32_t seed);      /* (the CP's read position to memory; step_core_start) */
+static uint32_t cp_rptr(void);                         /* (the CP's read position, register or its memory shadow) */
+static int ring_fence_packet_at(uint32_t fence, uint32_t end, uint32_t *words);
 
 static int
 say(const char *format, ...)
@@ -971,6 +974,7 @@ static struct block gmu = { "gmu", 0x03d6a000, 0x34000 };
 #define GMU_AO_GPU_CX_BUSY_STATUS GMU_WORD(0x930c)
 #define GMU_AHB_FENCE_STATUS    GMU_WORD(0x9313)
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)   /* (Linux a6xx_gmu.xml.h; write 7: all of it cleared) */
+#define GMU_AHB_FENCE_DROPPED   0x3u                    /* (fence_status_check: the write was dropped) */
 
 /*
  * dt: qcom,kgsl-3d0 "kgsl_3d0_reg_memory" at 0x3d00000 is the 3D core, and without power (the GMU
@@ -2693,6 +2697,7 @@ step_core_power(void)
 #define RBBM_PERFCTR_GPU_BUSY_MASKED GPU_WORD(0x050b)
 #define CP_RB_CNTL              GPU_WORD(0x0802)
 #define CP_RB_RPTR              GPU_WORD(0x0806)
+#define CP_RB_RPTR_ADDR         GPU_WORD(0x0804)  /* the 64-bit address NO_UPDATE-off makes the CP write its RPTR to */
 #define CP_RB_WPTR              GPU_WORD(0x0807)
 #define CP_SQE_CNTL             GPU_WORD(0x0808)
 #define CP_HW_FAULT             GPU_WORD(0x0821)
@@ -2799,6 +2804,16 @@ ring_register(uint32_t number, uint32_t value)
 static void
 ring_send(void)
 {
+	/*
+	 * GMU_AHB_FENCE_STATUS bit 0/1: the AHB fence DROPPED the write pointer write
+	 * (a6xx_gmu's fence_status_check). A kick that is dropped leaves the submission
+	 * in the ring and the command processor none the wiser: no fault, no interrupt,
+	 * no fence. The Pixel 3 A630 port counts these and writes WPTR again
+	 * (xnu/patches/0153, "WPTR writes the AHB fence dropped"); so do we.
+	 */
+	static uint32_t dropped_kicks;
+	uint32_t retries = 0;
+
 	if (ring_at >= ring_sent) {
 		to_memory(core_ring.memory + 4 * ring_sent, 4 * (ring_at - ring_sent));
 	} else {
@@ -2806,7 +2821,20 @@ ring_send(void)
 		to_memory(core_ring.memory, 4 * ring_at);
 	}
 	ring_sent = ring_at;
-	wr(gpu.base + CP_RB_WPTR, ring_at);      /* (the reference's kick: no barrier and no second write) */
+	wr(gpu.base + CP_RB_WPTR, ring_at);
+	while ((rd(gmu.base + GMU_AHB_FENCE_STATUS) & GMU_AHB_FENCE_DROPPED) && retries < 3) {
+		sleep_us(10);
+		wr(gpu.base + CP_RB_WPTR, ring_at);
+		retries++;
+	}
+	if (retries != 0) {
+		dropped_kicks++;
+		if (dropped_kicks <= 3) {          /* (adreno_loud is declared further down the file) */
+			printf("adreno: gpu: the AHB fence dropped the write pointer (WPTR %u): %u rewrite(s), %u such "
+			    "submissions so far, fence status %#x\n", ring_at, retries, dropped_kicks,
+			    rd(gmu.base + GMU_AHB_FENCE_STATUS));
+		}
+	}
 }
 
 /* Let the 3D core have what is in the ring, and wait until it has taken all of it and rests. */
@@ -2821,7 +2849,7 @@ ring_run(const char *what)
 	ring_send();
 	for (int i = 0; i < 20000 && (taken != ring_at || (status & ~1u)); i++) {
 		sleep_us(100);
-		taken = rd(gpu.base + CP_RB_RPTR);
+		taken = cp_rptr();
 		status = rd(gpu.base + RBBM_STATUS);
 	}
 	if (taken == ring_at && !(status & ~1u) && rd(gpu.base + CP_HW_FAULT) == 0 && !space_faulted(&core_space)) {
@@ -2861,9 +2889,16 @@ step_core_space(void)
 	}
 	announce("make the 3D core's memory: its ring, its SQE microcode, and a page to try writing to");
 	microcode = image_file("fw", gpu_firmware_name(GPU_FW_SQE), &size);
+	/*
+	 * The ring and the microcode each get one extra zeroed 4 KiB page after their last one, mapped in every space:
+	 * the CP fetches in chunks, and a chunk that begins in the last page of a buffer can be read past its end. The
+	 * extra page is not part of either buffer (RING_WORDS stays CORE_RING_SIZE / 4); it is only there so such a
+	 * fetch lands on memory that is translated instead of faulting in the SMMU (the "next fetch never translates"
+	 * shape). This is why cp_pages_check() can also walk the page past the end and call it present.
+	 */
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
-	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, PTE_CORE) ||
-	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
+	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE + 4096, PTE_CORE) ||
+	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4 + 4096, PTE_CORE | PTE_READ_ONLY) ||
 	    !block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 4096, PTE_CORE)) {
 		return false;
 	}
@@ -3038,6 +3073,8 @@ static int ring_window_callable = -1;           /* does TrustZone have the call 
 static bool ring_window_open;                   /* opened at this start of the command processor */
 static uint32_t ring_window_asked, ring_window_refused;
 
+static bool	gpu_soft_reset_inplace(const char *why);     /* (defined below; the ring waits for it) */
+
 static bool
 ring_switch_wanted(void)
 {
@@ -3087,18 +3124,16 @@ ring_window(void)
 
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
-static bool
-step_core_start(void)
+/*
+ * The 3D core's register block, as Linux's a6xx hw_init writes it before the command processor starts. step_core_start()
+ * uses it at boot; gpu_soft_reset_inplace() uses it again after a reset (ios-apollo xnu 0163's core_hw_regs()).
+ */
+static void
+core_hw_regs(void)
 {
 	static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01,
 		                                  0xb601, 0xf810 };
-	uint32_t blind = 0;
 
-	if (!cx_ready() || !core_is_on || !core_space_is_on) {
-		return false;
-	}
-	announce("write the 3D core's registers as Linux does before it starts the command processor: the first writes "
-	    "to the core itself");
 	put(&gbif, "halt", GBIF_HALT, 0);
 	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
 	put(&gpu, "rbbm_secvid_tsb_cntl", RBBM_SECVID_TSB_CNTL, 0);
@@ -3146,6 +3181,19 @@ step_core_start(void)
 	}
 	put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
+}
+
+static bool
+step_core_start(void)
+{
+	uint32_t blind = 0;
+
+	if (!cx_ready() || !core_is_on || !core_space_is_on) {
+		return false;
+	}
+	announce("write the 3D core's registers as Linux does before it starts the command processor: the first writes "
+	    "to the core itself");
+	core_hw_regs();
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -3155,6 +3203,12 @@ step_core_start(void)
 	put64(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE, blind ? CORE_NOWHERE : CORE_SQE_ADDRESS);
 	put64(&gpu, "cp_rb_base", CP_RB_BASE, CORE_RING_ADDRESS);
 	put(&gpu, "cp_rb_cntl", CP_RB_CNTL, CP_RB_CNTL_VALUE);
+	/*
+	 * (boot-arg gpu_rptr_shadow=1) No_UPDATE off and the writeback address programmed together, before the CP is
+	 * started: with the bit clear and the address 0 its first writeback is an SMMU write to IOVA 0. Seeded with the
+	 * ring's end the core is known to have read (0 at a start, after gpu_wake_core() reset the ring).
+	 */
+	cp_rptr_shadow_enable(ring_at);
 	get(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE);
 	get(&gpu, "cp_rb_base", CP_RB_BASE);
 	get(&gpu, "cp_rb_cntl", CP_RB_CNTL);
@@ -3171,7 +3225,7 @@ step_core_start(void)
 	printf("adreno: %u: alive after it; status %#x, interrupts %#x, command processor: fault %#x, interrupts %#x, "
 	    "protection %#x, ring read up to %u\n", step, rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
 	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
-	    rd(gpu.base + CP_RB_RPTR));
+	    cp_rptr());
 	get(&smmu, "sgfsr", SMMU_SGFSR);
 	get(&smmu, "sgfsynr0", SMMU_SGFSR + 8);
 	get(&smmu, "sgfsynr1", SMMU_SGFSR + 12);
@@ -3260,7 +3314,8 @@ step_core_commands(void)
 #define TARGET_HEIGHT           2400
 #define TARGET_ROW              4352            /* 1088 pixels: the next multiple of 64 bytes */
 
-extern void MiniIOMobileFramebufferShow(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes);
+extern void MiniIOMobileFramebufferShow(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_bytes,
+    uint32_t flags);
 
 static void
 ring_fill(uint32_t top, uint32_t bottom, uint32_t red, uint32_t green, uint32_t blue)
@@ -3341,7 +3396,7 @@ step_frame(void)
 		printf("adreno: %u: the picture is not what the 3D core was told to draw\n", step);
 		return false;
 	}
-	MiniIOMobileFramebufferShow((const uint8_t *)core_target.memory, TARGET_WIDTH, TARGET_HEIGHT, TARGET_ROW);
+	MiniIOMobileFramebufferShow((const uint8_t *)core_target.memory, TARGET_WIDTH, TARGET_HEIGHT, TARGET_ROW, 0);
 	printf("adreno: %u: A PICTURE DRAWN BY THE GPU IS ON THE PANEL: orange, white, blue from the top\n", step);
 	return true;
 }
@@ -3662,7 +3717,7 @@ gpu_block_stop(void)
 		/* (what the core looks like when it is given back: a GMU that then does not answer may have its reasons here) */
 		printf("adreno: %u: the 3D core before it is stopped: status %#x, interrupts %#x, ring read up to %u of %u; the GMU "
 		    "sees it busy: %#x\n", step, rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
-		    rd(gpu.base + CP_RB_RPTR), ring_at, rd(gmu.base + GMU_AO_GPU_CX_BUSY_STATUS));
+		    cp_rptr(), ring_at, rd(gmu.base + GMU_AO_GPU_CX_BUSY_STATUS));
 		core_bus_halt(core_stuck);
 		printf("adreno: %u: the GPU block's bus has been halted%s (rbbm_gbif_halt_ack %#x, gbif halt_ack %#x)\n", step,
 		    core_stuck ? ", the 3D core's side too, and stays so" : " and let go again", rd(gpu.base + RBBM_GBIF_HALT_ACK),
@@ -3798,6 +3853,7 @@ gpu_chip_id(void)
 #define GPU_ADDRESSES_START     0x20000000ull   /* above everything the steps use; below 4 GB, as Linux keeps them */
 #define GPU_ADDRESSES_SIZE      0xe0000000ull
 #define GPU_FENCE_AT            0x40            /* in the scratch page */
+#define GPU_RPTR_AT             0x50            /* ... the CP's read position when it copies it to memory (NO_UPDATE off) */
 #define GPU_TIMES_AT            0x400           /* ... and when the core began and ended each of its last submissions */
 #define GPU_TIMES               64
 #define CP_ALWAYS_ON_COUNTER    0x0980          /* ticks of the 19.2 MHz crystal, 64 bits: for the core to read itself */
@@ -3807,18 +3863,94 @@ gpu_chip_id(void)
 #define CP_IB1_REM_SIZE         GPU_WORD(0x092a)
 #define CP_IB2_BASE             GPU_WORD(0x092b)
 #define CP_IB2_REM_SIZE         GPU_WORD(0x092d)
+#define CP_IB2_DWORDS           GPU_WORD(0x0944)       /* (a6xx.xml.h; CP_IB1_DWORDS is 0x0943) */
+/*
+ * The queue counters an A6xx has (a6xx.xml.h 0x0939-0x094d). CP_MEQ_AVAIL (0x1d9), CP_CSQ_AVAIL (0x1d7) and
+ * CP_STAT are the a3xx/a5xx register map; on an A6xx the same state is CP_ROQ_AVAIL_RB/IB1/IB2/MRB (REM in bits
+ * 16-31, "dwords still in the queue incl the one being consumed") and the CP_ROQ_*_STATUS read/write pointers
+ * (0x0939+). Reading the a5xx offsets here would be a read of an undecoded CP address, so the A6xx ones are used.
+ */
+#define CP_ROQ_AVAIL_RB         GPU_WORD(0x0948)
+#define CP_ROQ_AVAIL_IB2        GPU_WORD(0x094a)
+#define CP_ROQ_AVAIL_MRB        GPU_WORD(0x094c)
+#define CP_ROQ_IB1_STATUS       GPU_WORD(0x093a)       /* (RPTR 0-9, WPTR 16-25) */
 #define CP_INDIRECT_BUFFER      0x3f
 #define EVENT_INVALIDATE_DEPTH  0x18
 #define EVENT_INVALIDATE_COLOR  0x19
 
+static TUNABLE(uint32_t, gTableUpdate, "gpu_table_update", 0);
+static TUNABLE(uint32_t, gRptrShadow, "gpu_rptr_shadow", 0);    /* (the CP's read position to memory; see cp_rptr()) */
+static bool cp_rptr_shadow_on;          /* boot-arg gpu_rptr_shadow=0: read the CP's read position from memory */
 static bool gpu_kept;
 static uint32_t gpu_fence;              /* the number of the last submission */
+/*
+ * The in-place soft reset (ios-apollo xnu 0163) and its watchdog (0174): three soft resets within a minute and the GPU
+ * is declared dead, so hakios_gpu_ready() is false and clients get an error instead of hanging. gpu_recover=0 turns
+ * the whole recovery machinery off (HakiosGPU does not start its watch), so gpu_dead can stay false there.
+ */
+static bool gpu_dead;
+static uint64_t gpu_soft_at[3];
+static uint32_t gpu_soft_resets;
+static uint32_t gpu_watch_fence;
+static uint64_t gpu_watch_since;
+#define GPU_WATCHDOG_MS         5000
+
+
+/*
+ * The command processor's read position. Usually the CP_RB_RPTR register. With the RPTR writeback on (NO_UPDATE
+ * clear, CP_RB_RPTR_ADDR = the scratch page), the microcode also copies it to memory, and that copy is what a
+ * repeated submission needs (FFT-infra/Adreno650 measured "Submit failures 2480 -> 0"); read it there instead.
+ */
+static uint32_t
+cp_rptr(void)
+{
+	if (cp_rptr_shadow_on && core_scratch.memory != 0) {
+		volatile uint32_t *shadow = (volatile uint32_t *)(core_scratch.memory + GPU_RPTR_AT);
+
+		to_memory((vm_offset_t)shadow, 4);
+		return *shadow;
+	}
+	return rd(gpu.base + CP_RB_RPTR);
+}
+
+/*
+ * Make the command processor copy its read position into the scratch page (NO_UPDATE clear, CP_RB_RPTR_ADDR =
+ * GPU_RPTR_AT), starting from `seed` (the ring's end the core is known to have reached). The two halves go together:
+ * with the bit clear and the address 0 the CP's first writeback is an SMMU write to IOVA 0, the step-20 fault
+ * "status 0x80000402, address 0, syndrome 0x20032". Called at every start of the command processor (boot and wake),
+ * because the register block loses both when GX loses power.
+ */
+static void
+cp_rptr_shadow_enable(uint32_t seed)
+{
+	volatile uint32_t *shadow;
+
+	if (gRptrShadow == 0 || core_scratch.memory == 0) {
+		cp_rptr_shadow_on = false;
+		return;
+	}
+	shadow = (volatile uint32_t *)(core_scratch.memory + GPU_RPTR_AT);
+	*shadow = seed;
+	to_memory((vm_offset_t)shadow, 4);
+	put64(&gpu, "cp_rb_rptr_addr", CP_RB_RPTR_ADDR, CORE_SCRATCH_ADDRESS + GPU_RPTR_AT);
+	put(&gpu, "cp_rb_cntl (rptr to memory)", CP_RB_CNTL, CP_RB_CNTL_VALUE & ~(1u << 27));
+	cp_rptr_shadow_on = true;
+	{
+		static bool said;
+
+		if (!said) {
+			said = true;
+			printf("adreno: gpu: the CP copies its read position to 0x%x (starts at %u; CP_RB_CNTL %#x, "
+			    "RPTR_ADDR %#x:%#x)\n", CORE_SCRATCH_ADDRESS + GPU_RPTR_AT, seed, rd(gpu.base + CP_RB_CNTL),
+			    rd(gpu.base + CP_RB_RPTR_ADDR + 4), rd(gpu.base + CP_RB_RPTR_ADDR));
+		}
+	}
+}
 static uint32_t gpu_timed;              /* ... of the last whose times have been added up */
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
 static volatile uint64_t gpu_busy_total; /* ... the same, never set back: the governor's (gpu_gov_thread) */
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
-static TUNABLE(uint32_t, gTableUpdate, "gpu_table_update", 0);
 static TUNABLE(uint32_t, gSpaceReturn, "gpu_space_return", 0);   /* (hand the CP back before a space is freed; regression on the first submit) */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
@@ -4044,7 +4176,7 @@ hakios_adreno_stop(void)
 bool
 hakios_gpu_ready(void)
 {
-	return gpu_kept;
+	return gpu_kept && !gpu_dead;
 }
 
 /* The answers to msm's GET_PARAM (Linux's adreno_get_param for this GPU; the numbers are msm_drm.h's). */
@@ -4415,6 +4547,7 @@ ring_core_space_return(const char *why)
 		    "TABLE_UPDATE 5f/1/0, 53/4/%08x/%08x/00000000/00000000, EVENT/1/%u, 5f/1/1\n", why, from, ring_at, fence,
 		    w0, w1, EVENT_CACHE_INVALIDATE);
 	}
+	to_memory(core_scratch.memory + GPU_FENCE_AT, 4);       /* (the fence coherence, as in gpu_submit()) */
 	ring_send();
 	for (uint32_t waited = 0; waited < 5000 && !took; waited++) {
 		sleep_us(100);
@@ -4422,12 +4555,12 @@ ring_core_space_return(const char *why)
 	}
 	if (!took) {
 		printf("adreno: %s: the core did not take the shared tables in 500 ms (word %u, wanted %u, RPTR %u of %u): "
-		    "its tables are kept\n", why, hakios_gpu_fence_word(), fence, rd(gpu.base + CP_RB_RPTR), ring_at);
+		    "its tables are kept\n", why, hakios_gpu_fence_word(), fence, cp_rptr(), ring_at);
 		return false;
 	}
 	if (adreno_loud) {
 		printf("adreno: loud: %s: back on the shared tables (word %u), RPTR %u of %u, SMMU TTBR0 0x%llx\n", why,
-		    hakios_gpu_fence_word(), rd(gpu.base + CP_RB_RPTR), ring_at, (unsigned long long)hakios_gpu_ttbr());
+		    hakios_gpu_fence_word(), cp_rptr(), ring_at, (unsigned long long)hakios_gpu_ttbr());
 	}
 	return true;
 }
@@ -4641,7 +4774,7 @@ hakios_gpu_ttbr(void)
 uint32_t
 hakios_gpu_ring_rptr(void)
 {
-	return core_runs ? rd(gpu.base + CP_RB_RPTR) : 0;
+	return core_runs ? cp_rptr() : 0;
 }
 
 uint32_t
@@ -4666,13 +4799,354 @@ hakios_gpu_ib_base(void)
 	return (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE);
 }
 
+/* ---- the command processor's translation state -------------------------------------------------- */
+
+/*
+ * Our GPU page tables are three levels of 4 KiB tables over 39 bits of address (dt qcom,use-3-lvl-tables;
+ * SMMU_TCR_39_BITS = T0SZ 25), so a walk from TTBR0 is L1 (1 GiB) -> L2 (2 MiB) -> L3 (4 KiB): there is no L0.
+ * The tables are kernel memory; every entry is read as two 32-bit words through rd(), which is noinline and one
+ * instruction -- the hypervisor traps a post-indexed load, which is why this file reads registers a word at a time.
+ */
+static uint64_t
+table_entry(const uint64_t *table, uint32_t index)
+{
+	vm_offset_t at = (vm_offset_t)&table[index];
+
+	return (uint64_t)rd(at + 4) << 32 | rd(at);
+}
+
+/* The space whose root is `root` (the CP's/SMMU's TTBR0): core_space or the client the processor last switched to. */
+static struct gpu_space *
+space_with_root(uint64_t root)
+{
+	if (core_space.root != NULL && kvtophys((vm_offset_t)core_space.root) == root) {
+		return &core_space;
+	}
+	if (gpu_space_now != NULL && gpu_space_now->root != NULL &&
+	    kvtophys((vm_offset_t)gpu_space_now->root) == root) {
+		return gpu_space_now;
+	}
+	return NULL;
+}
+
+/* One of a space's tables, by its physical address (the walk needs the kernel view to read it). */
+static uint64_t *
+table_with_phys(struct gpu_space *space, uint64_t phys)
+{
+	for (uint32_t i = 0; i < space->table_count; i++) {
+		if (space->tables[i].phys == phys) {
+			return space->tables[i].table;
+		}
+	}
+	return NULL;
+}
+
+static bool space_walk_loud = true;     /* (a whole buffer's pages: the answer, not every level of it) */
+
+static void
+entry_say(const char *level, uint32_t index, uint64_t entry)
+{
+	unsigned type = (unsigned)(entry & 3);
+
+	printf(" %s[%u]=%#llx %s", level, index, (unsigned long long)entry,
+	    type == 0 ? "NOT PRESENT" : type == 1 ? "block" : type == 3 ? "table/page" : "reserved");
+	if (type != 0) {
+		printf(" AF=%u AP=%u SH=%u Attr=%u", (unsigned)(entry >> 10 & 1), (unsigned)(entry >> 6 & 3),
+		    (unsigned)(entry >> 8 & 3), (unsigned)(entry >> 2 & 7));
+	}
+}
+
+/*
+ * Walk the tables for `address` and print where it lands. 2: a 4 KiB page, 1: a block, 0: nothing (a fetch of this
+ * address faults). `out` is the output address when present. The walk prints under adreno_loud; the caller prints the
+ * verdict always.
+ */
+static unsigned
+space_walk(struct gpu_space *space, uint64_t address, const char *what, uint64_t *out)
+{
+	uint32_t l1 = (uint32_t)(address >> 30 & 0x1ff), l2 = (uint32_t)(address >> 21 & 0x1ff);
+	uint32_t l3 = (uint32_t)(address >> 12 & 0x1ff);
+	uint64_t entry;
+	uint64_t *table;
+
+	*out = 0;
+	if (space == NULL || space->root == NULL) {
+		if (adreno_loud && space_walk_loud) {
+			printf("adreno: loud: walk %#llx (%s): no known space has this TTBR0 root\n",
+			    (unsigned long long)address, what);
+		}
+		return 0;
+	}
+	table = space->root;
+	entry = table_entry(table, l1);
+	if (adreno_loud && space_walk_loud) {
+		printf("adreno: loud: walk %#llx (%s):", (unsigned long long)address, what);
+		entry_say("L1", l1, entry);
+	}
+	if ((entry & 1) == 0 || (entry & 3) == 2) {
+		return 0;
+	}
+	if ((entry & 3) == 1) {
+		*out = (entry & 0x0000ffffc0000000ull) | (address & 0x3fffffffull);
+		return 1;
+	}
+	if ((table = table_with_phys(space, entry & PTE_ADDRESS)) == NULL) {
+		if (adreno_loud && space_walk_loud) {
+			printf(" -> the L2 table 0x%llx is not one of this space's\n",
+			    (unsigned long long)(entry & PTE_ADDRESS));
+		}
+		return 0;
+	}
+	entry = table_entry(table, l2);
+	if (adreno_loud && space_walk_loud) {
+		entry_say(" L2", l2, entry);
+	}
+	if ((entry & 1) == 0 || (entry & 3) == 2) {
+		return 0;
+	}
+	if ((entry & 3) == 1) {
+		*out = (entry & 0x0000ffffffe00000ull) | (address & 0x1fffffull);
+		return 1;
+	}
+	if ((table = table_with_phys(space, entry & PTE_ADDRESS)) == NULL) {
+		if (adreno_loud && space_walk_loud) {
+			printf(" -> the L3 table 0x%llx is not one of this space's\n",
+			    (unsigned long long)(entry & PTE_ADDRESS));
+		}
+		return 0;
+	}
+	entry = table_entry(table, l3);
+	if (adreno_loud && space_walk_loud) {
+		entry_say(" L3", l3, entry);
+	}
+	if ((entry & 1) == 0 || (entry & 3) != 3) {
+		return 0;
+	}
+	*out = entry & PTE_ADDRESS;
+	return 2;
+}
+
+/*
+ * Every 4 KiB page a buffer can make the CP fetch, and the one page past its rounded-up end (the CP fetches in chunks,
+ * so a chunk that begins in the last page can read past the end): is each translated? Returns the first body page that
+ * is not, or 0; `guard_missing` is the first address of the page past the end when that one is not translated. The
+ * per-page walks print under loud; the summary line prints when `say`.
+ */
+static uint64_t
+cp_pages_check(struct gpu_space *space, uint64_t base, uint64_t bytes, const char *what, bool summary,
+    uint64_t *guard_missing)
+{
+	uint64_t first_missing = 0, out;
+	uint32_t pages = (uint32_t)((bytes + 4095) / 4096), present = 0;
+
+	if (guard_missing != NULL) {
+		*guard_missing = 0;
+	}
+	if (bytes == 0) {
+		return 0;                               /* (a zero-length IB is never fetched) */
+	}
+	for (uint32_t page = 0; page < pages; page++) {
+		if (space_walk(space, base + (uint64_t)page * 4096, what, &out) != 0) {
+			present++;
+		} else if (first_missing == 0) {
+			first_missing = base + (uint64_t)page * 4096;
+		}
+	}
+	if (guard_missing != NULL && space_walk(space, base + (uint64_t)pages * 4096, what, &out) == 0) {
+		*guard_missing = base + (uint64_t)pages * 4096;
+	}
+	if (summary) {
+		if (first_missing == 0) {
+			printf(" %s %#llx+%llu: %u/%u pages", what, (unsigned long long)base, (unsigned long long)bytes,
+			    present, pages);
+			if (guard_missing != NULL && *guard_missing != 0) {
+				printf(" (the guard page %#llx is not translated)", (unsigned long long)*guard_missing);
+			}
+		} else {
+			printf(" %s %#llx+%llu: %u/%u pages, FIRST NOT PRESENT %#llx", what, (unsigned long long)base,
+			    (unsigned long long)bytes, present, pages, (unsigned long long)first_missing);
+		}
+	}
+	return first_missing;
+}
+
+/*
+ * Is every 4 KiB page of [address, address + size) translated in `space`? `missing` (when not NULL) is the first
+ * address that is not. For a buffer's whole length, from HakiosGPU before a submission: a BO whose page is not in the
+ * client's tables is one the GPU cannot read, whatever the command stream says.
+ */
+bool
+hakios_gpu_space_covers(void *opaque, uint64_t address, uint64_t size, uint64_t *missing)
+{
+	struct gpu_space *space = opaque != NULL ? opaque : &core_space;
+	uint64_t out, first = address & ~(uint64_t)4095, end = (address + size + 4095) & ~(uint64_t)4095;
+	bool covers = true, was_loud = space_walk_loud;
+
+	if (missing != NULL) {
+		*missing = 0;
+	}
+	if (size == 0 || end < first) {
+		return true;
+	}
+	space_walk_loud = false;                /* (a buffer is thousands of pages: one answer, not every level) */
+	for (uint64_t at = first; at < end; at += 4096) {
+		if (space_walk(space, at, "a buffer's page", &out) == 0) {
+			if (missing != NULL) {
+				*missing = at;
+			}
+			covers = false;
+			break;
+		}
+	}
+	space_walk_loud = was_loud;
+	return covers;
+}
+
+/* The ring, the SQE microcode and the scratch page in `space`: map any page the walk finds missing (from the block). */
+static uint32_t
+cp_map_block(struct gpu_space *space, const struct gpu_block *block, uint64_t attributes)
+{
+	uint32_t added = 0;
+	uint64_t out;
+
+	for (uint32_t offset = 0; offset < block->size; offset += 4096) {
+		if (space_walk(space, block->address + offset, "a shared block", &out) == 0 &&
+		    space_map(space, block->address + offset, kvtophys(block->memory + offset), attributes)) {
+			added++;
+		}
+	}
+	if (added != 0) {
+		space_commit(space);
+		printf("adreno: %u page(s) of %#llx were not translated in the CP's tables: mapped\n", added,
+		    (unsigned long long)block->address);
+	}
+	return added;
+}
+
+/* The last client submission's IBs, kept for the stall report (the CP's own table, not the SMMU's). */
+#define CP_LAST_IBS             16
+static uint64_t cp_ib_address[CP_LAST_IBS];
+static uint32_t cp_ib_words[CP_LAST_IBS], cp_ib_count;
+static uint32_t cp_ib_fence;            /* (the submission those IBs are; the newest, for the report) */
+static bool cp_first_dump;
+
+/*
+ * Each of the last few submissions with the IB list it was actually given (with gpu_ib_chunks=1 that is the chunk
+ * list, which is what must be re-emitted on a retry -- resubmitting a chunk list recorded for a *later* submission
+ * retried the readback when the draw had parked) and the ring range it occupies. The ring range is what the tail
+ * check must compare against: `ring_at` is where the ring ends *now*, which is a later submission's end after one
+ * more queueing or a retry, and comparing this submission's fence packet against it is what made a correct ring write
+ * read as "THE RING WRITE IS THE BUG".
+ */
+#define CP_SUBMISSIONS          8
+static struct cp_submission {
+	uint32_t fence;
+	uint32_t count;                 /* how many IBs the submission was given */
+	uint32_t kept;                  /* ... of those, how many are in address[]/words[] (a retry needs them all) */
+	uint64_t address[CP_LAST_IBS];
+	uint32_t words[CP_LAST_IBS];
+	uint32_t ring_from, ring_to;
+} cp_submissions[CP_SUBMISSIONS];
+static uint32_t cp_submission_next;
+
+static struct cp_submission *
+cp_submission_of(uint32_t fence)
+{
+	for (uint32_t k = 0; k < CP_SUBMISSIONS; k++) {
+		struct cp_submission *sub = &cp_submissions[(cp_submission_next + CP_SUBMISSIONS - 1 - k) % CP_SUBMISSIONS];
+
+		if (sub->fence == fence && sub->fence != 0) {
+			return sub;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * The CP's translation state: the SMMU context it uses, its global stream table, the CP's ring/SQE bases and the pages
+ * the CP must fetch for the ring, the microcode, the scratch page and each IB of the submission. On the first client
+ * submission and on a stall the compact verdict prints always (`why`); the per-level walks and register dumps print
+ * under adreno_loud. This is what answers "the next fetch never translates": if the walk lands on NOT PRESENT, the
+ * line names the page; if every page is present and the FSR has a fault, the fault is a write (address 0 -- the RPTR
+ * writeback with NO_UPDATE clear) or the CP's own table (which this processor cannot read) rather than a fetch.
+ */
+static void
+cp_translation_dump(const char *why, const uint64_t *addresses, const uint32_t *words, uint32_t count)
+{
+	uint32_t cb = smmu_context(&core_space);
+	uint64_t ttbr = hakios_gpu_ttbr(), root = ttbr & PTE_ADDRESS;
+	struct gpu_space *space = space_with_root(root);
+	uint64_t missing = 0;
+
+	if (!core_runs || gpu_asleep) {
+		printf("adreno: %s: the CP's translation: the GPU is not running (asleep %d, core %d)\n", why, gpu_asleep,
+		    core_runs);
+		return;
+	}
+	if (adreno_loud) {
+		printf("adreno: loud: %s: SMMU gsCR0 %#x, SMR0 %#x, S2CR0 %#x\n", why, rd(smmu.base + 0),
+		    rd(smmu.base + SMMU_SMR(0)), rd(smmu.base + SMMU_S2CR(0)));
+		printf("adreno: loud: %s: context %u: SCTLR %#x, TCR %#x, TTBR0 %#llx (ASID %u, root %#llx), TCR2 %#x; "
+		    "FSR %#x, FAR %#llx, FSYNR0 %#x\n", why, core_space.context,
+		    rd(smmu.base + cb + SMMU_CB_SCTLR), rd(smmu.base + cb + SMMU_CB_TCR), (unsigned long long)ttbr,
+		    (unsigned)(ttbr >> 48 & 0xff), (unsigned long long)root, rd(smmu.base + cb + SMMU_CB_TCR2),
+		    rd(smmu.base + cb + SMMU_CB_FSR),
+		    (unsigned long long)rd(smmu.base + cb + SMMU_CB_FAR + 4) << 32 | rd(smmu.base + cb + SMMU_CB_FAR),
+		    rd(smmu.base + cb + SMMU_CB_FSYNR0));
+		printf("adreno: loud: %s: CP_RB_BASE %#x, CP_RB_CNTL %#x (NO_UPDATE %s), CP_RB_RPTR %u, RPTR writeback shadow "
+		    "%u, RPTR_ADDR %#x:%#x; SQE base %#llx; IB1 %#llx rem %u\n", why, rd(gpu.base + CP_RB_BASE),
+		    rd(gpu.base + CP_RB_CNTL), (rd(gpu.base + CP_RB_CNTL) & (1u << 27)) ? "set" : "CLEAR",
+		    rd(gpu.base + CP_RB_RPTR),
+		    *(volatile uint32_t *)(core_scratch.memory + GPU_RPTR_AT),
+		    rd(gpu.base + CP_RB_RPTR_ADDR + 4), rd(gpu.base + CP_RB_RPTR_ADDR),
+		    (unsigned long long)((uint64_t)rd(gpu.base + CP_SQE_INSTR_BASE + 4) << 32 |
+		    rd(gpu.base + CP_SQE_INSTR_BASE)), (unsigned long long)hakios_gpu_ib_base(), hakios_gpu_ib_rem());
+		/*
+		 * (the read-position writeback: a601a's a6xx_rb_start programs CP_RB_RPTR_ADDR before CP_RB_CNTL; 0:0
+		 * with NO_UPDATE clear is the CP writing its read pointer to IOVA 0 -- the address-0 SMMU fault seen at
+		 * step 20. The word above is the shadow itself, as this processor's cache last saw it.)
+		 */
+		if ((rd(gpu.base + CP_RB_CNTL) & (1u << 27)) == 0 && rd(gpu.base + CP_RB_RPTR_ADDR) == 0 &&
+		    rd(gpu.base + CP_RB_RPTR_ADDR + 4) == 0) {
+			printf("adreno: %s: NO_UPDATE is clear and CP_RB_RPTR_ADDR is 0: the CP's next read-pointer write is "
+			    "an SMMU write to IOVA 0\n", why);
+		}
+	}
+	printf("adreno: %s: CP fetch pages: TTBR0 %#llx (%s)", why, (unsigned long long)ttbr,
+	    space == NULL ? "no known space" : space == &core_space ? "the shared space" : "a client's space");
+	{
+		uint64_t guard = 0;
+		uint64_t sqe, scratch;
+
+		missing = cp_pages_check(space, CORE_RING_ADDRESS, RING_WORDS * 4, "ring", true, &guard);
+		sqe = cp_pages_check(space, CORE_SQE_ADDRESS, core_sqe.size, "SQE", false, &guard);
+		scratch = cp_pages_check(space, CORE_SCRATCH_ADDRESS, 4096, "scratch", false, &guard);
+		if (missing == 0 && (sqe != 0 || scratch != 0)) {
+			missing = sqe != 0 ? sqe : scratch;
+		}
+	}
+	for (uint32_t i = 0; i < count && i < CP_LAST_IBS; i++) {
+		uint64_t guard = 0;
+		uint64_t at = cp_pages_check(space, addresses[i], (uint64_t)words[i] * 4, "IB", i == 0, &guard);
+
+		if (at != 0 && missing == 0) {
+			missing = at;
+		}
+	}
+	if (missing == 0) {
+		printf("; every page the CP can fetch is translated\n");
+	} else {
+		printf("; FIRST NOT PRESENT %#llx (a fetch of it faults)\n", (unsigned long long)missing);
+	}
+}
+
 /* The ring's software pointers and the core's, for the handover line and the loud submit lines. */
 void
 hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr)
 {
 	*at = ring_at;
 	*sent = ring_sent;
-	*rptr = core_runs ? rd(gpu.base + CP_RB_RPTR) : 0;
+	*rptr = core_runs ? cp_rptr() : 0;
 	*wptr = core_runs ? rd(gpu.base + CP_RB_WPTR) : 0;
 }
 
@@ -4931,18 +5405,65 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	 * words the core had not read (the wrap, suspect (c)).
 	 */
 	updates = gTableUpdate && gpu_spaces_on() && (gpu_space_now != NULL || switch_to != NULL);
-	wanted = 20 + (updates ? 11 : 0) + 4 * count + (switch_to != NULL ? RING_SWITCH_WORDS : 0);
-	for (int i = 0; i < 20000; i++) {
-		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
-		if (room >= wanted) {
-			break;
+	wanted = 22 + (updates ? 11 : 0) + 4 * count + (switch_to != NULL ? RING_SWITCH_WORDS : 0);
+	/*
+	 * Room comes back only if the core drains the ring. A parked submission leaves it drained never, so this
+	 * loop used to spin its full 2 s and then refuse; and the submission behind it waited on the same park.
+	 * Measured on device: eagl_test drew and presented frames 1-3 and then printed nothing for a minute,
+	 * blocked inside Mesa's next submit. When RPTR has not moved for 2 s the core is parked, not slow:
+	 * reset it in place (2 ms, no power cycle) and let this submission through -- the reset-and-resubmit that
+	 * did draw a frame on 2026-12-04.
+	 */
+	{
+		uint32_t seen = cp_rptr();
+		unsigned still = 0;
+
+		for (int i = 0; i < 20000; i++) {
+			room = (cp_rptr() + RING_WORDS - ring_at - 1) % RING_WORDS;
+			if (room >= wanted) {
+				break;
+			}
+			if (cp_rptr() == seen) {
+				if (++still == 20000) {         /* 2 s at 100 us: parked */
+					printf("adreno: gpu: ring full for %u words (%u free), RPTR %u unmoved for 2 s: "
+					    "resetting in place and taking the submission\n", wanted, room, seen);
+					if (gpu_soft_reset_inplace("a full ring no one drains")) {
+						seen = cp_rptr();
+						still = 0;
+					}
+				}
+			} else {
+				seen = cp_rptr();
+				still = 0;
+			}
+			sleep_us(100);
 		}
-		sleep_us(100);
 	}
 	if (room < wanted) {
 		printf("adreno: the ring has no room for a submission of %u words in %u free (RPTR %u, ring_at %u): not taken\n",
-		    wanted, room, rd(gpu.base + CP_RB_RPTR), ring_at);
+		    wanted, room, cp_rptr(), ring_at);
 		return 0;
+	}
+	/*
+	 * CP_RB_CNTL.NO_UPDATE clear makes the CP copy its read pointer to the address it was given; nobody programs
+	 * that address here, so it is 0 and the copy is an SMMU write to IOVA 0 -- the observed step-20 fault
+	 * "status 0x80000402, address 0, syndrome 0x20032". The Adreno650 repeat-submit fix clears the bit and reads
+	 * the shadow, which needs that address mapped first; until it is, put the bit back and say so, once.
+	 */
+	{
+		static bool said;
+
+		uint32_t cntl = rd(gpu.base + CP_RB_CNTL);
+
+		if ((cntl & (1u << 27)) == 0 && rd(gpu.base + CP_RB_RPTR_ADDR) == 0 &&
+		    rd(gpu.base + CP_RB_RPTR_ADDR + 4) == 0) {
+			put(&gpu, "cp_rb_cntl no_update (the RPTR writeback has no address)", CP_RB_CNTL, cntl | 1u << 27);
+			if (!said) {
+				said = true;
+				printf("adreno: cp_rb_cntl had NO_UPDATE clear with no RPTR writeback address (0:0): the CP "
+				    "would write its read pointer to IOVA 0; put back (%#x)\n", rd(gpu.base + CP_RB_CNTL));
+			}
+		}
 	}
 	gpu_times();
 	ring_from = ring_at;                    /* (everything this submission writes, for the preamble dump) */
@@ -4955,10 +5476,44 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	in = gpu_space_now != NULL ? gpu_space_now : &core_space;
 	in->last_fence = gpu_fence;
 	fence_space[gpu_fence % FENCE_SPACES] = gpu_space_now;
+	cp_ib_count = count < CP_LAST_IBS ? count : CP_LAST_IBS;
+	cp_ib_fence = gpu_fence;
+	for (uint32_t i = 0; i < cp_ib_count; i++) {
+		cp_ib_address[i] = addresses[i];
+		cp_ib_words[i] = words[i];
+	}
+	{
+		/* (this submission's own list and ring range: what a retry re-emits and what its tail check compares) */
+		struct cp_submission *sub = &cp_submissions[cp_submission_next];
+
+		bzero(sub, sizeof(*sub));
+		sub->fence = gpu_fence;
+		sub->count = count;
+		sub->kept = cp_ib_count;
+		sub->ring_from = ring_from;
+		sub->ring_to = ring_at;         /* (set again after ring_send(): this is only the start) */
+		for (uint32_t i = 0; i < cp_ib_count; i++) {
+			sub->address[i] = cp_ib_address[i];
+			sub->words[i] = cp_ib_words[i];
+		}
+		cp_submission_next = (cp_submission_next + 1) % CP_SUBMISSIONS;
+	}
+	if (!cp_first_dump) {
+		/*
+		 * The first client submission: make sure every page the CP can fetch for the ring, the microcode and the
+		 * scratch page is in its tables (the whole block, including the guard page past the ring), then say what
+		 * the walk shows. Once: after this the blocks do not move.
+		 */
+		cp_first_dump = true;
+		cp_map_block(in, &core_ring, PTE_CORE);
+		cp_map_block(in, &core_sqe, PTE_CORE | PTE_READ_ONLY);
+		cp_map_block(in, &core_scratch, PTE_CORE);
+		cp_translation_dump("the first client submission", addresses, words, count);
+	}
 	if (adreno_loud) {
 		printf("adreno: loud: submission %u begins: fence %u, ring_at %u, ring_sent %u, %u free (wanted %u), RPTR %u, WPTR %u; "
 		    "fence word %u; space %p (%s, context %u, root/TTBR 0x%llx); SMMU TTBR0 0x%llx; %u IBs%s\n", gpu_fence, gpu_fence,
-		    ring_at, ring_sent, room, wanted, rd(gpu.base + CP_RB_RPTR), rd(gpu.base + CP_RB_WPTR),
+		    ring_at, ring_sent, room, wanted, cp_rptr(), rd(gpu.base + CP_RB_WPTR),
 		    hakios_gpu_fence_word(), (void *)gpu_space_now, gpu_space_now != NULL ? "a client's" : "the shared",
 		    in->context, (unsigned long long)kvtophys((vm_offset_t)in->root), (unsigned long long)hakios_gpu_ttbr(),
 		    count, updates ? ", with the table update" : ", no table update");
@@ -5000,9 +5555,9 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	/*
 	 * (the reference's submit is exactly this: ring_time, INVALIDATE_DEPTH,
 	 * INVALIDATE_COLOR, the IBs, WFI, ring_time, CP_SCRATCH_REG2, CACHE_FLUSH.
-	 * The CACHE_INVALIDATE that a page-table switch needs stays inside the
-	 * gpu_table_update=1 block above; with one shared space there is nothing
-	 * for the UCHE to drop and the reference does not emit it.)
+	 * The CACHE_INVALIDATE before a table switch stays inside the
+	 * gpu_table_update=1 block above; the one after the IBs below is new
+	 * (2026-11-29: a BO the UCHE kept, when a client IB parks with no fault).)
 	 */
 	for (uint32_t i = 0; i < count; i++) {
 		if (i == 0) {
@@ -5018,6 +5573,14 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 		ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
 	}
 	/*
+	 * The engine's caches again, now that the IBs have run: the same CACHE_INVALIDATE as the one a table update
+	 * emits before them, and for the same reason (a shader, a descriptor or a state block the UCHE kept from an
+	 * earlier submission or from this processor's own writes). Cheap, and it sits between the work and its fence so
+	 * the flush is part of what the fence means.
+	 */
+	ring_command(CP_EVENT_WRITE, 1);
+	ring(EVENT_CACHE_INVALIDATE);
+	/*
 	 * The reference's submit ends here with the same two packets ours had dropped while the CP was
 	 * suspected of refusing them (2026-11-28): CP_REG_TO_MEM marks the end of the timed work, and
 	 * CP_SCRATCH_REG2 carries the submission's number where Linux's a6xx_submit and the vendor's
@@ -5027,7 +5590,7 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	ring_register(CP_SCRATCH_REG2, gpu_fence);
 	if (adreno_loud) {
 		printf("adreno: loud: ring %s: base 0x%x, %u words; RPTR %u, WPTR %u; about to send %u..%u; fence page 0x%x\n",
-		    ring_window_open ? "window" : "processor", CORE_RING_ADDRESS, RING_WORDS, rd(gpu.base + CP_RB_RPTR),
+		    ring_window_open ? "window" : "processor", CORE_RING_ADDRESS, RING_WORDS, cp_rptr(),
 		    rd(gpu.base + CP_RB_WPTR), ring_from, ring_at, CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	}
 	ring_command(CP_EVENT_WRITE, 4);
@@ -5050,6 +5613,12 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 		} while (dump != ring_at);
 		printf("\n");
 	}
+	/*
+	 * Fence coherence (ios-guacamole, ios16): the page the core is about to write must not still be a stale zero in
+	 * this processor's cache -- clean it before the kick, and every read of it (hakios_gpu_done()) invalidates the
+	 * line first. Cheap and independent of everything above.
+	 */
+	to_memory(core_scratch.memory + GPU_FENCE_AT, 4);
 	hakios_gpu_tlb_invalidate(gpu_space_now);
 	if (adreno_loud) {
 		printf("adreno: loud: preamble: TLBI ASID %u for %s space before ring_send (SMMU TTBR0 0x%llx)\n",
@@ -5057,19 +5626,48 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 		    gpu_space_now != NULL ? "the client's" : "the shared", (unsigned long long)hakios_gpu_ttbr());
 	}
 	ring_send();
+	{
+		/* (the submission's range ends where the emitter stopped, now that everything is written) */
+		struct cp_submission *sub = cp_submission_of(gpu_fence);
+
+		if (sub != NULL) {
+			sub->ring_to = ring_at;
+		}
+	}
+	if (adreno_loud) {
+		/*
+		 * The emitter's own check, at the one moment `ring_at` is certainly this submission's end: the completion
+		 * packet must be the last thing in the ring. The stall reports the same against the recorded range; if the
+		 * two ever disagree, the bookkeeping moved, not the write.
+		 */
+		uint32_t w[8];
+		int at = ring_fence_packet_at(gpu_fence, ring_at, w);
+
+		if (at >= 0 && at + 4 == 7) {
+			printf("adreno: loud: submission %u: the fence packet is the last thing in the ring (words %u..%u)\n",
+			    gpu_fence, ring_from, ring_at);
+		} else {
+			printf("adreno: loud: submission %u: THE FENCE PACKET IS NOT THE RING'S TAIL (found %d, last is 3):",
+			    gpu_fence, at);
+			for (uint32_t k = 0; k < 8; k++) {
+				printf(" %08x", w[k]);
+			}
+			printf("\n");
+		}
+	}
 	/*
 	 * A write pointer written while the core is busy is a doorbell: if the core is
 	 * between submissions it can be missed. RPTR says whether the core took it; if
 	 * it did not, write WPTR again (bounded: three tries, and the client's wait is
 	 * the real bound).
 	 */
-	for (uint32_t kick = 0; kick < 3 && rd(gpu.base + CP_RB_RPTR) != ring_at && !hakios_gpu_done(gpu_fence); kick++) {
+	for (uint32_t kick = 0; kick < 3 && cp_rptr() != ring_at && !hakios_gpu_done(gpu_fence); kick++) {
 		sleep_us(200);
 		wr(gpu.base + CP_RB_WPTR, ring_at);
 		settle();
 		if (adreno_loud && kick != 0) {
 			printf("adreno: loud: submission %u: RPTR %u of %u, WPTR written again (%u)\n", gpu_fence,
-			    rd(gpu.base + CP_RB_RPTR), ring_at, kick + 1);
+			    cp_rptr(), ring_at, kick + 1);
 		}
 	}
 	if (adreno_loud) {
@@ -5083,12 +5681,12 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 		    "interrupt %s; RPTR now %u, WPTR now %u\n", gpu_fence, ring_sent > ring_at ? 0 : ring_sent, ring_at, count,
 		    CORE_SCRATCH_ADDRESS + GPU_FENCE_AT, gpu_fence,
 		    gpu_irq_wanted && !gpu_irq_given_up ? "asked for (CP_EVENT_IRQ)" : "not asked for (polled fence word)",
-		    rd(gpu.base + CP_RB_RPTR), rd(gpu.base + CP_RB_WPTR));
+		    cp_rptr(), rd(gpu.base + CP_RB_WPTR));
 		sleep_us(1000);
 		uint32_t cpint = rd(gpu.base + CP_INTERRUPT_STATUS), st = rd(gpu.base + RBBM_STATUS);
 
 		printf("adreno: loud: submission %u, 1 ms on: RPTR %u, WPTR %u, status %#x, CP fault %#x, CP int %#x, protect %#x; "
-		    "fence word %u; SMMU TTBR0 0x%llx\n", gpu_fence, rd(gpu.base + CP_RB_RPTR), rd(gpu.base + CP_RB_WPTR), st,
+		    "fence word %u; SMMU TTBR0 0x%llx\n", gpu_fence, cp_rptr(), rd(gpu.base + CP_RB_WPTR), st,
 		    rd(gpu.base + CP_HW_FAULT), cpint, rd(gpu.base + CP_PROTECT_STATUS), hakios_gpu_fence_word(),
 		    (unsigned long long)hakios_gpu_ttbr());
 		if (cpint & 1) {                /* A6XX_CP_INT_CP_OPCODE_ERROR */
@@ -5111,7 +5709,7 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 			sleep_us(1000);
 			printf("adreno: loud: submission %u, %u ms on: IB1 base %#x dwords %u rem %u (ROQ %u); RPTR %u; status %#x; "
 			    "fence word %u\n", gpu_fence, ms + 2, rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_DWORDS),
-			    rd(gpu.base + CP_IB1_REM_SIZE), rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16, rd(gpu.base + CP_RB_RPTR),
+			    rd(gpu.base + CP_IB1_REM_SIZE), rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16, cp_rptr(),
 			    rd(gpu.base + RBBM_STATUS), hakios_gpu_fence_word());
 		}
 	}
@@ -5161,7 +5759,7 @@ hakios_gpu_hung(void)
 	if (gpu_asleep || !core_runs || (int32_t)(now_seen[0] - gpu_fence) >= 0) {
 		hang_still_since = 0;           /* (nothing outstanding) */
 	} else {
-		now_seen[1] = rd(gpu.base + CP_RB_RPTR);
+		now_seen[1] = cp_rptr();
 		now_seen[2] = rd(gpu.base + CP_IB1_BASE);
 		now_seen[3] = rd(gpu.base + CP_IB1_REM_SIZE);
 		if (hang_still_since == 0 || memcmp(now_seen, hang_seen, sizeof(hang_seen)) != 0) {
@@ -5176,31 +5774,20 @@ hakios_gpu_hung(void)
 	return hung;
 }
 
-bool
-hakios_gpu_recover(void)
+/*
+ * The reset: the GMU and the 3D core down and back, as KGSL's gmu_suspend for a GMU that is not asked (iOSPlus10
+ * 0287). Called by hakios_gpu_recover() (a hang found by the watch, gpu_recover=1) and by the one retry of a parked
+ * submission (gpu_park_retry()). `release` is what a recovery does and a retry must not: let every waiter go by moving
+ * the fence word to the last submission (a retry's own fence is the one the client then sees), and put the work down
+ * as lost (gpu_fence_failed()/space_faulted()). gpu_gov_mtx is taken here; the caller holds gGPULock.
+ */
+static bool
+gpu_core_restart(bool release, uint32_t failed_after, uint32_t failed_upto, struct gpu_space *blamed)
 {
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
-	uint64_t began = mach_absolute_time(), minute, ns;
-	uint32_t done;
-	struct gpu_space *blamed;
+	uint64_t began = mach_absolute_time();
 	bool ok;
 
-	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
-	if (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute) {
-		if (gpu_recoveries < 1000) {
-			printf("adreno: THE GPU HAS HUNG AGAIN: three times within a minute; it is not brought back any more\n");
-			gpu_recoveries = 1000;
-		}
-		return false;
-	}
-	to_memory((vm_offset_t)word, 4);
-	done = *word;
-	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
-	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
-	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
-	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
-	    gpu_recoveries + 1);
-	hakios_gpu_report("hung");
 	lck_mtx_lock(&gpu_gov_mtx);
 	gpu_irq_off(true);                      /* (11-19: the core is reset and loses its power; gpu_wake_core() takes it again) */
 	step = 0;
@@ -5243,13 +5830,15 @@ hakios_gpu_recover(void)
 		if (ring_switches != 0) {
 			space_load(gpu_space_now != NULL ? gpu_space_now : &core_space);
 		}
-		gpu_failed_after = done;
-		gpu_failed_upto = gpu_fence;
-		gpu_failed_space = blamed;
-		gpu_failed_any = true;
-		*word = gpu_fence;              /* (every waiter let go: what it waited for will not come) */
-		to_memory((vm_offset_t)word, 4);
-		thread_wakeup((event_t)&gpu_irq_event);  /* (11-19: ... at once, not at their next look) */
+		if (release) {
+			gpu_failed_after = failed_after;
+			gpu_failed_upto = failed_upto;
+			gpu_failed_space = blamed;
+			gpu_failed_any = true;
+			*word = gpu_fence;      /* (every waiter let go: what it waited for will not come) */
+			to_memory((vm_offset_t)word, 4);
+			thread_wakeup((event_t)&gpu_irq_event);  /* (11-19: ... at once, not at their next look) */
+		}
 		gpu_recoveries++;
 		gpu_recovered_at[2] = gpu_recovered_at[1];
 		gpu_recovered_at[1] = gpu_recovered_at[0];
@@ -5257,9 +5846,215 @@ hakios_gpu_recover(void)
 		hang_still_since = 0;
 	}
 	lck_mtx_unlock(&gpu_gov_mtx);
+	return ok;
+}
+
+/* (the watch's three times within a minute: after that the GPU is left as it is) */
+static bool
+gpu_recover_allowed(void)
+{
+	uint64_t began = mach_absolute_time(), minute;
+
+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+	if (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute) {
+		if (gpu_recoveries < 1000) {
+			printf("adreno: THE GPU HAS HUNG AGAIN: three times within a minute; it is not brought back any more\n");
+			gpu_recoveries = 1000;
+		}
+		return false;
+	}
+	return true;
+}
+
+/*
+ * ios-apollo (EmirCakir7/ios-apollo @ 9b58cc9, xnu patch 0163) met this exact park on this exact GPU -- boot 110:
+ * eight hangs, each "cp fault 0, int 0", IB1 `rem 0` or frozen, each recovered in 2 ms -- with an in-place soft reset,
+ * no power cycle. Their sequence, as ported here (their code quoted first):
+ *
+ *   gpu_wr(gpu, GPU_CP_SQE_CNTL, 0);
+ *   gpu_wr(gpu, GPU_RBBM_SW_RESET_CMD, 1); (void)gpu_rd(...); delay(100);
+ *   gpu_wr(gpu, GPU_RBBM_SW_RESET_CMD, 0); delay(100);
+ *   fsr = gpu_rd(smmu, cb + SMMU_CB_FSR); if (fsr & SMMU_FSR_ALL) gpu_wr(smmu, cb + SMMU_CB_FSR, fsr);
+ *   core_hw_regs(gpu);                                     (step 19's register block again)
+ *   gpu_wr(gpu, GPU_CP_SQE_CNTL, 1); delay(2000);
+ *   ring: CP_ME_INIT {0x2f, 3, 0x20000000, 0,0,0,0,0}, then CP_SET_SECURE_MODE 0;
+ *   gpu_to_memory(ring, 4 * at); gpu_wr(gpu, GPU_CP_RB_WPTR, at);
+ *   poll CP_RB_RPTR == at and RBBM_STATUS idle, 2 s; fail on CP_HW_FAULT;
+ *   kept.at = kept.sent = at; scratch[KEPT_FENCE_AT] = kept.fence;   (everything before counts as done)
+ *
+ * Our SMMU has one context for the 3D core (clients are ASIDs in it, see space_load()), so there is one FSR to clear.
+ * `RBBM_SW_RESET_CMD` is register 0x0043 (the "0x43" of the apollo note); the value written is 1 then 0.
+ */
+static bool
+gpu_soft_reset_inplace(const char *why)
+{
+	uint32_t context = smmu_context(&core_space);
+	uint32_t at, rptr = ~0u, status = ~0u, fsr, recent = 0;
+	uint64_t began = mach_absolute_time(), ns, minute;
+	bool ok;
+
+	if (!gpu_kept || gpu_dead || gpu_asleep || !core_runs || !core_is_on) {
+		return false;
+	}
+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+	for (unsigned i = 0; i < 3; i++) {
+		if (gpu_soft_at[i] != 0 && began - gpu_soft_at[i] < minute) {
+			recent++;
+		}
+	}
+	if (recent >= 3) {
+		gpu_dead = true;
+		printf("adreno: gpu: %u in-place resets within a minute: THE GPU IS DECLARED DEAD; clients get errors from now "
+		    "on (hakios_gpu_ready() is false)\n", recent);
+		return false;
+	}
+	/* 1. stop the command processor */
+	wr(gpu.base + CP_SQE_CNTL, 0);
+	/* 2. the core's own reset (0x0043): assert, 100 us, release, 100 us */
+	wr(gpu.base + RBBM_SW_RESET_CMD, 1);
+	(void)rd(gpu.base + RBBM_SW_RESET_CMD);
+	sleep_us(100);
+	wr(gpu.base + RBBM_SW_RESET_CMD, 0);
+	sleep_us(100);
+	/* 3. the SMMU's record of any fault, so a stale one is not read as this attempt's */
+	fsr = rd(smmu.base + context + SMMU_CB_FSR);
+	if (fsr != 0) {
+		wr(smmu.base + context + SMMU_CB_FSR, fsr);     /* (write-one-to-clear, as apollo) */
+	}
+	/* 4. the register block again, as at boot (put() is silent while the GPU is kept: `quiet') */
+	core_hw_regs();
+	/* 5. the command processor again, with ME_INIT and out of secure mode at ring word 0 */
+	ring_at = ring_sent = 0;
+	wr(gpu.base + CP_SQE_INSTR_BASE, CORE_SQE_ADDRESS);
+	wr(gpu.base + CP_SQE_INSTR_BASE + 4, 0);
+	wr(gpu.base + CP_RB_BASE, CORE_RING_ADDRESS);
+	wr(gpu.base + CP_RB_BASE + 4, 0);
+	wr(gpu.base + CP_RB_CNTL, CP_RB_CNTL_VALUE);
+	cp_rptr_shadow_enable(0);
+	wr(gpu.base + CP_SQE_CNTL, 1);
+	sleep_us(2000);
+	ring_command(CP_ME_INIT, 8);
+	ring(0x0000002f);
+	ring(0x00000003);
+	ring(0x20000000);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring_command(CP_SET_SECURE_MODE, 1);
+	ring(0);
+	at = ring_at;
+	to_memory(core_ring.memory, 4 * at);
+	ring_sent = at;
+	wr(gpu.base + CP_RB_WPTR, at);
+	for (uint32_t i = 0; i < 20000 && (rptr != at || (status & ~1u)); i++) {
+		sleep_us(100);
+		rptr = cp_rptr();
+		status = rd(gpu.base + RBBM_STATUS);
+	}
+	ok = rptr == at && !(status & ~1u) && rd(gpu.base + CP_HW_FAULT) == 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-	printf("adreno: %s after %llu ms; submissions %u to %u are lost\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
-	    ns / NSEC_PER_MSEC, done + 1, gpu_fence);
+	if (ok) {
+		/* (everything submitted before this counts as done, as apollo writes kept.fence: waiters retire) */
+		ring_at = ring_sent = at;
+		*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
+		to_memory(core_scratch.memory + GPU_FENCE_AT, 4);
+		thread_wakeup((event_t)&gpu_irq_event);
+		hang_still_since = 0;
+		gpu_watch_fence = 0;
+		gpu_soft_at[2] = gpu_soft_at[1];
+		gpu_soft_at[1] = gpu_soft_at[0];
+		gpu_soft_at[0] = began;
+		gpu_soft_resets++;
+		printf("adreno: gpu: in-place soft reset after submission %u (%s): back in %llu ms, reset %u (SMMU FSR was "
+		    "%#x, no power cycle); submissions up to %u count as done\n", gpu_fence, why, ns / NSEC_PER_MSEC,
+		    gpu_soft_resets, fsr, gpu_fence);
+	} else {
+		printf("adreno: gpu: in-place soft reset after submission %u (%s) FAILED: ring read up to %u of %u, status %#x, "
+		    "CP fault %#x, SMMU FSR %#x\n", gpu_fence, why, rptr, at, status, rd(gpu.base + CP_HW_FAULT), fsr);
+	}
+	return ok;
+}
+
+/*
+ * ios-apollo xnu 0174's watchdog: clients with short waits may never reach a 1 s wait, so every 5 s a submission whose
+ * fence has not moved, with no CP fault and no CP interrupt, gets the in-place reset. Bound by the 3-a-minute rule
+ * inside gpu_soft_reset_inplace(). Called from HakiosGPU's watch thread every 250 ms (gpu_recover=0 turns it off).
+ */
+bool
+hakios_gpu_watchdog(void)
+{
+	uint64_t now = mach_absolute_time(), window;
+	uint32_t word;
+
+	if (!gpu_kept || gpu_dead || gpu_asleep || !core_runs) {
+		gpu_watch_fence = 0;
+		return false;
+	}
+	word = hakios_gpu_fence_word();
+	if ((int32_t)(word - gpu_fence) >= 0) {
+		gpu_watch_fence = 0;                    /* (nothing outstanding) */
+		return false;
+	}
+	if (gpu_watch_fence != gpu_fence) {
+		gpu_watch_fence = gpu_fence;            /* (a new submission: its clock starts now) */
+		gpu_watch_since = now;
+		return false;
+	}
+	nanoseconds_to_absolutetime((uint64_t)GPU_WATCHDOG_MS * NSEC_PER_MSEC, &window);
+	if (now - gpu_watch_since < window) {
+		return false;
+	}
+	if (rd(gpu.base + CP_HW_FAULT) != 0 || rd(gpu.base + CP_INTERRUPT_STATUS) != 0) {
+		return false;                           /* (a fault is the fault path's business, not a park) */
+	}
+	printf("adreno: gpu: watchdog: submission %u not done after %u s (word %u, CP fault 0, int 0)\n", gpu_fence,
+	    GPU_WATCHDOG_MS / 1000, word);
+	if (!gpu_soft_reset_inplace("the 5 s watchdog")) {
+		return false;
+	}
+	gpu_watch_fence = 0;
+	return true;
+}
+
+bool
+hakios_gpu_recover(void)
+{
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	uint64_t began = mach_absolute_time(), ns;
+	uint32_t done;
+	struct gpu_space *blamed;
+	bool ok = false, soft = false;
+
+	if (gpu_dead) {
+		return false;
+	}
+	to_memory((vm_offset_t)word, 4);
+	done = *word;
+	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
+	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
+	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
+	    "is %s's; bringing it back\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's");
+	hakios_gpu_report("hung");
+	/*
+	 * ios-apollo 0163 first (the 2 ms in-place reset: the core's power stays on and nobody is blamed), the full
+	 * power cycle only if that did not take (or if it has been used up for this minute).
+	 */
+	ok = gpu_soft_reset_inplace("the watchdog");
+	if (ok) {
+		soft = true;
+	} else if (gpu_recover_allowed()) {
+		ok = gpu_core_restart(true, done, gpu_fence, blamed);
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	if (ok && soft) {
+		printf("adreno: THE GPU IS BACK after %llu ms (in place); submissions up to %u count as done\n",
+		    ns / NSEC_PER_MSEC, gpu_fence);
+	} else {
+		printf("adreno: %s after %llu ms; submissions %u to %u are lost\n",
+		    ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK", ns / NSEC_PER_MSEC, done + 1, gpu_fence);
+	}
 	return ok;
 }
 
@@ -5326,9 +6121,11 @@ hakios_gpu_report(const char *why)
 	}
 	printf("adreno: gpu: %s: submission %u is the last, the core has done %u; ring: read up to %u, written up to %u; status "
 	    "%#x, interrupts %#x; command processor: fault %#x, interrupts %#x, protection %#x\n", why, gpu_fence,
-	    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), rd(gpu.base + CP_RB_RPTR), ring_at,
+	    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), cp_rptr(), ring_at,
 	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), rd(gpu.base + CP_HW_FAULT),
 	    rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS));
+	printf("adreno: gpu:   GMU AHB fence status %#x (bit 0/1 set: the last write pointer write was dropped)\n",
+	    rd(gmu.base + GMU_AHB_FENCE_STATUS));
 	printf("adreno: gpu:   in the first command buffer at %#llx, %u dwords, %u to go (ROQ %u); in the second at %#llx, %u to go\n",
 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_DWORDS),
 	    rd(gpu.base + CP_IB1_REM_SIZE), rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16,
@@ -5375,11 +6172,184 @@ hakios_gpu_state(const char *why, uint32_t fence)
 	}
 	printf("adreno: loud: %s: fence %u, word %u (last %u, %s); RPTR %u WPTR %u, ring_at %u ring_sent %u; IB1 %#llx dwords "
 	    "%u rem %u (ROQ %u); RBBM %#x, CP int %#x fault %#x protect %#x; space %p, SMMU TTBR0 %#llx\n", why, fence,
-	    hakios_gpu_fence_word(), gpu_fence, hakios_gpu_done(fence) ? "done" : "NOT done", rd(gpu.base + CP_RB_RPTR),
+	    hakios_gpu_fence_word(), gpu_fence, hakios_gpu_done(fence) ? "done" : "NOT done", cp_rptr(),
 	    rd(gpu.base + CP_RB_WPTR), ring_at, ring_sent, (unsigned long long)hakios_gpu_ib_base(),
 	    rd(gpu.base + CP_IB1_DWORDS), rd(gpu.base + CP_IB1_REM_SIZE), rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16,
 	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_HW_FAULT),
 	    rd(gpu.base + CP_PROTECT_STATUS), (void *)gpu_space_now, (unsigned long long)hakios_gpu_ttbr());
+}
+
+/*
+ * The one retry (task: reset and retry a parked client submission exactly once). A park with CP_HW_FAULT == 0 and
+ * CP_INTERRUPT_STATUS == 0 has no command the CP refused and no fault address: the whole pipeline is parked, which is
+ * the signature hakios-metal documents ("no fault register was set in any hang measured"). So reset the core the same
+ * way gpu_recover=1 does, without letting the waiters go (a recovery moves the fence word; that would make the client
+ * believe its frame is done with zeros) and without blaming the space, then submit the same command buffers again.
+ * The retry's fence is newer than the client's, so the client's buffers are done when the retry completes.
+ */
+static uint32_t gpu_retried_fence;              /* the submission a retry was already made for (0: none) */
+
+void hakios_gpu_ib_compare(uint32_t fence);     /* iokit/Kernel/hakios.gpu.cpp: the IB bytes against one that drew */
+
+static void
+gpu_park_retry(uint32_t fence)
+{
+	struct cp_submission *sub = cp_submission_of(fence);
+	uint32_t fault, cpint, retry;
+
+	if (!gpu_kept || gpu_asleep || !core_runs || fence == 0 || fence == gpu_retried_fence) {
+		return;                                 /* (once per submission, and never without a running core) */
+	}
+	if (hakios_gpu_done(fence)) {
+		return;                                 /* (the word already advanced: nothing parked) */
+	}
+	if (sub == NULL || sub->count == 0) {
+		return;                                 /* (no record of that submission's IBs: do not guess) */
+	}
+	if (sub->kept < sub->count) {
+		printf("adreno: gpu: submission %u has %u IBs, only %u kept: not retried (a partial re-run would not be the "
+		    "same submission)\n", fence, sub->count, sub->kept);
+		return;
+	}
+	fault = rd(gpu.base + CP_HW_FAULT);
+	cpint = rd(gpu.base + CP_INTERRUPT_STATUS);
+	if (fault != 0 || cpint != 0) {
+		printf("adreno: gpu: submission %u stalled with a fault (CP fault %#x, CP int %#x): not retried\n", fence, fault,
+		    cpint);
+		return;
+	}
+	gpu_retried_fence = fence;
+	printf("adreno: gpu: the first submission parked with no fault; reset and retry\n");
+	/* (apollo 0163 in place first; the power cycle only if it does not take) */
+	if (!gpu_soft_reset_inplace("a parked submission") &&
+	    !(gpu_recover_allowed() && gpu_core_restart(false, 0, 0, NULL))) {
+		printf("adreno: gpu: ... the retry was not made: the reset did not take\n");
+		return;
+	}
+	/*
+	 * The same IB list THAT submission was given -- with gpu_ib_chunks=1 that is its chunk list, not the newest
+	 * submission's (before, a stall of the draw retried whatever was queued last, i.e. the readback), and not one
+	 * coalesced IB (the chunk boundaries were part of what was being tested). A new fence number, so the client's old
+	 * one is done when this is.
+	 */
+	retry = gpu_submit(NULL, sub->address, sub->words, sub->kept);
+	if (retry == 0) {
+		printf("adreno: gpu: ... the retry was not taken (the ring had no room)\n");
+		return;
+	}
+	for (uint32_t waited = 0; waited < 1000 && !hakios_gpu_done(retry); waited++) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (hakios_gpu_done(retry)) {
+		printf("adreno: gpu: ... the retry drew (fence %u, %u IB(s) of submission %u re-emitted, %s)\n", retry,
+		    sub->kept, fence, "the client's next wait finds its frame");
+	} else {
+		printf("adreno: gpu: ... the retry parked too (fence %u, word %u, IB1 %#llx rem %u): the command content is "
+		    "the same and the pipeline parks again\n", retry, hakios_gpu_fence_word(),
+		    (unsigned long long)hakios_gpu_ib_base(), rd(gpu.base + CP_IB1_REM_SIZE));
+	}
+}
+
+/*
+ * Where the completion packet of `fence` is among the 8 ring words ending at `end` (3: the last thing in the ring,
+ * its 5 words being the last 5). The 8 words are copied into `words` either way. -1: not there.
+ */
+static int
+ring_fence_packet_at(uint32_t fence, uint32_t end, uint32_t *words)
+{
+	uint32_t from = (end + RING_WORDS - 8) % RING_WORDS;
+
+	for (uint32_t k = 0; k < 8; k++) {
+		words[k] = ((const uint32_t *)core_ring.memory)[(from + k) % RING_WORDS];
+	}
+	for (uint32_t k = 0; k + 4 < 8; k++) {
+		if ((words[k] >> 28) == 7 && ((words[k] >> 16) & 0x7f) == 0x46 && (words[k] & 0x3fff) == 4 &&
+		    words[k + 2] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && words[k + 3] == 0 && words[k + 4] == fence) {
+			return (int)k;
+		}
+	}
+	return -1;
+}
+
+/*
+ * Whether the submission's completion packet really is the last thing in its ring range, and where the CP's queues
+ * stand. The range is the one recorded when the submission was emitted (cp_submission_of()), not `ring_at`: after a
+ * later submission or a retry, `ring_at` is another submission's end, and comparing this one's fence packet against it
+ * says "the ring write is the bug" about a ring write that was right. Called from hakios_gpu_stall() (always).
+ */
+static void
+ring_tail_say(uint32_t fence)
+{
+	struct cp_submission *sub = cp_submission_of(fence);
+	uint32_t words[8], end = sub != NULL ? sub->ring_to : ring_at;
+	int found = ring_fence_packet_at(fence, end, words);
+
+	printf("adreno: STALL: submission %u's ring range is %s%u..%u (ring_at is %u%s):", fence,
+	    sub != NULL ? "" : "unknown, using ", sub != NULL ? sub->ring_from : (end + RING_WORDS - 8) % RING_WORDS, end,
+	    ring_at, sub != NULL && sub->ring_to == ring_at ? "" : ", a later submission's end");
+	for (uint32_t k = 0; k < 8; k++) {
+		printf(" %08x", words[k]);
+	}
+	printf("\n");
+	if (found >= 0) {
+		printf("adreno: STALL: the fence event for submission %u is %s (%u word(s) after it); %s\n", fence,
+		    found + 4 == 7 ? "the LAST packet in its ring range" : "in its ring range but NOT at its end",
+		    found + 4 == 7 ? 0 : (uint32_t)(7 - (found + 4)),
+		    found + 4 == 7 ? "the ring write is right: the CP is not executing the tail" :
+		    "THE RING WRITE IS THE BUG: words after the fence event");
+	} else {
+		printf("adreno: STALL: the fence event for submission %u is NOT in the last 8 words of its ring range: THE RING "
+		    "WRITE IS THE BUG (the emitter wrote something else there)\n", fence);
+	}
+	printf("adreno: STALL: CP queues (A6xx map): IB1 dwords %u rem %u; IB2 base %#llx dwords %u rem %u; ROQ avail "
+	    "RB %u IB1 %u IB2 %u MRB %u (in dwords); IB1 read/write %u/%u; MEQ/CSQ/STAT are a3xx/a5xx names, no A6xx "
+	    "register\n", rd(gpu.base + CP_IB1_DWORDS), rd(gpu.base + CP_IB1_REM_SIZE),
+	    (unsigned long long)((uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE)),
+	    rd(gpu.base + CP_IB2_DWORDS), rd(gpu.base + CP_IB2_REM_SIZE),
+	    rd(gpu.base + CP_ROQ_AVAIL_RB) >> 16, rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16,
+	    rd(gpu.base + CP_ROQ_AVAIL_IB2) >> 16, rd(gpu.base + CP_ROQ_AVAIL_MRB) >> 16,
+	    rd(gpu.base + CP_ROQ_IB1_STATUS) & 0x3ff, rd(gpu.base + CP_ROQ_IB1_STATUS) >> 16 & 0x3ff);
+}
+
+/*
+ * A submission that has not come back, reported once per fence and WITHOUT adreno_loud (the fault lines): the word, the
+ * CP's pointers, and then the translation state of every page the CP must have fetched. Called by gpuWait() when its
+ * patience runs out.
+ */
+void
+hakios_gpu_stall(uint32_t fence)
+{
+	struct cp_submission *sub = cp_submission_of(fence);
+	static uint32_t said;
+	uint32_t context = smmu_context(&core_space);
+
+	if (fence != 0 && fence == said) {
+		return;                                 /* (one report per stalled submission) */
+	}
+	said = fence;
+	if (!core_runs || gpu_asleep) {
+		printf("adreno: STALL: fence %u not done; THE GPU IS NOT RUNNING (asleep %d, core %d)\n", fence, gpu_asleep,
+		    core_runs);
+		return;
+	}
+	to_memory(core_scratch.memory + GPU_FENCE_AT, 4);        /* (invalidate the fence line before reading it) */
+	printf("adreno: STALL: fence %u is not done: word %u, last %u; RPTR %u WPTR %u, ring_at %u ring_sent %u; IB1 %#llx "
+	    "dwords %u rem %u (ROQ %u); RBBM %#x, CP int %#x fault %#x protect %#x\n", fence, hakios_gpu_fence_word(),
+	    gpu_fence, cp_rptr(), rd(gpu.base + CP_RB_WPTR), ring_at, ring_sent,
+	    (unsigned long long)hakios_gpu_ib_base(), rd(gpu.base + CP_IB1_DWORDS), rd(gpu.base + CP_IB1_REM_SIZE),
+	    rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16, rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_INTERRUPT_STATUS),
+	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_PROTECT_STATUS));
+	/* (the completion packet at the ring's tail, and the queues; always, as the rest of the stall decoding) */
+	ring_tail_say(fence);
+	cp_translation_dump("a stalled submission", sub != NULL ? sub->address : cp_ib_address,
+	    sub != NULL ? sub->words : cp_ib_words, sub != NULL ? sub->count : cp_ib_count);
+	/* (file:line of the dwords: the parked IB against the last one that completed; loud) */
+	hakios_gpu_ib_compare(fence);
+	/* (the reset and one retry; its verdict always prints) */
+	gpu_park_retry(fence);
+	if (space_faulted(&core_space)) {
+		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
+	}
 }
 
 /* ---- all of it together ---------------------------------------------------------------------------- */

@@ -362,7 +362,7 @@ freeze the phone. The same class of bug was behind the USB gadget's `STARTTRANSF
 | `hakios-port-userland/` | Mesa 25.0.7 build, `hakios-drm`, `gl_test`, EAGL/OSMesa adapter |
 | `hakios-port-battery/`, `hakios-port-small/` | PM8150B gauge, AW8697 haptics, PM8150L torch notes |
 | `hakios-port-ref/` | Diff against the working xiongnemo/hakios-alioth submit path |
-| `tools/mkadt.py` | Generates the Apple Device Tree; `--board`, `--gmu-fw`, `--sqe-fw`, `--zap-mdt`, `--zap-seg` |
+| `tools/mkadt.py` | Generates the Apple Device Tree; `--board`, `--gmu-fw`, `--sqe-fw`, `--zap-mdt`, `--zap-seg`, `--box` |
 | `tools/mkpayload.py` | Packs kernel + ADT + boot-args into the shim payload |
 | `tools/mkiosroot.sh` | Builds the HFS+ iOS root from the IPSW images |
 | `tools/sweet-root-tweaks.py` | Bring-up changes to the root (Setup skip, activation, daemons) |

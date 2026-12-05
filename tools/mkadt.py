@@ -4,6 +4,12 @@
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:
     mkadt.py OUT.adt [--board sweet|alioth] [--dump] [--qemu] [--highmem]
+               [--box [DEST=]SRC ...]
+
+--box packs a file (destination defaults to its basename) into the
+/sweet-box node, which sweet_box.c installs at boot with sweetboxroot=1:
+one "file<N>" property per entry, value = u16 destlen | dest | u32 size |
+data, plus "count" (and "version"=1).
 """
 import hashlib, os, struct, sys
 
@@ -143,7 +149,8 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, board='sweet', gpu_props=()):
+def build(seed=None, qemu=False, highmem=False, board='sweet', gpu_props=(),
+          box_props=()):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     b = BOARDS[board]
     PHYS_BASE, MEM_SIZE = b['PHYS_BASE'], b['MEM_SIZE']
@@ -320,6 +327,12 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', gpu_props=()):
     # GPU firmware for bsd/dev/sweet_gpu.c: trust-zone-visible blobs live in
     # the ADT as raw properties (SecureDTLookupEntry("/sweet-gpu")).
     gpu = [node('sweet-gpu', [ph()] + list(gpu_props))] if gpu_props else []
+    # SWEETBOX root install from the boot image (bsd/dev/sweet_box.c):
+    # /sweet-box has "version", "count" and one "file<N>" property per file,
+    # value = u16 destlen | dest (relative, no leading '/') | u32 size | data.
+    box = [node('sweet-box', [ph(), ('version', u32(1)),
+                              ('count', u32(len(box_props)))] + list(box_props))
+           ] if box_props else []
 
     return node('device-tree', [
         ph(),
@@ -330,7 +343,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', gpu_props=()):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + gpu + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + gpu + box + ([] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
@@ -347,8 +360,22 @@ if __name__ == '__main__':
             data = open(sys.argv[sys.argv.index(opt) + 1], 'rb').read()
             print(f'{opt}: {len(data)} bytes -> /sweet-gpu {prop}', file=sys.stderr)
             gpu_props.append((prop, data))
+    # SWEETBOX root install payloads: --box [DEST=]SRC, repeatable.
+    box_props = []
+    for i, arg in enumerate(sys.argv):
+        if arg != '--box' or i + 1 >= len(sys.argv):
+            continue
+        spec = sys.argv[i + 1]
+        dest, src = spec.split('=', 1) if '=' in spec else (os.path.basename(spec), spec)
+        dest = dest.lstrip('/')
+        if not dest or len(dest) > 255 or '\0' in dest:
+            raise SystemExit(f'--box: bad destination {dest!r}')
+        data = open(src, 'rb').read()
+        packed = struct.pack('<H', len(dest)) + dest.encode() + struct.pack('<I', len(data)) + data
+        box_props.append((f'file{len(box_props)}', packed))
+        print(f'--box: {len(data)} bytes -> /sweet-box /{dest}', file=sys.stderr)
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board,
-                 gpu_props=gpu_props)
+                 gpu_props=gpu_props, box_props=box_props)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

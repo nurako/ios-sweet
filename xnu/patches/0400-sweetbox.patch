@@ -28,7 +28,7 @@ new file mode 100644
 index 0000000..571cc0f
 --- /dev/null
 +++ b/bsd/dev/sweet_box.c
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,461 @@
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +/*
 + * SWEETBOX (0400): install files from the PC into the running iOS root
@@ -76,6 +76,7 @@ index 0000000..571cc0f
 +#include <sys/uio.h>
 +#include <libkern/libkern.h>
 +#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
 +#include <vm/vm_kern.h>
 +
 +extern int sweet_ufs_box_read(uint32_t first, void *dst, uint32_t count);
@@ -174,7 +175,7 @@ index 0000000..571cc0f
 +	"usr/libexec/sweet-autorun",
 +	"usr/local/bin/",
 +	"var/local/bin/",
-+	"var/local/lib/",
++	"usr/local/lib/",
 +	"System/Library/LaunchDaemons/",
 +	"System/Library/xpc/launchd.plist",
 +	NULL
@@ -223,7 +224,7 @@ index 0000000..571cc0f
 +		kmem_free(kernel_map, kva, BOX_BYTES);
 +		return NULL;
 +	}
-+	if (h->state != BOX_STATE_PENDING) {
++	if (h->state == BOX_STATE_FAILED) {          /* (test: a state-1 mailbox is applied again) */
 +		printf("SWEET BOX: mailbox state %u, not pending; skipping\n", h->state);
 +		kmem_free(kernel_map, kva, BOX_BYTES);
 +		return NULL;
@@ -366,6 +367,76 @@ index 0000000..571cc0f
 +	return written;
 +}
 +
++/*
++ * Root install from the boot image: mkadt.py --box emits /sweet-box with
++ * "count" and one "file<N>" property per entry, value = u16 destlen | dest
++ * (relative, no leading '/') | u32 size | data. This runs regardless of the
++ * mailbox state, so a bad/stale mailbox cannot block the boot-image path.
++ */
++void
++sweet_box_adt_init(void)
++{
++	DTEntry node;
++	const void *prop;
++	unsigned int length;
++	uint32_t root = 0;
++
++	(void)PE_parse_boot_argn("sweetboxroot", &root, sizeof(root));
++	if (!root) {
++		return;
++	}
++	if (SecureDTLookupEntry(NULL, "/sweet-box", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "count", &prop, &length) != kSuccess ||
++	    prop == NULL || length < sizeof(uint32_t)) {
++		return;
++	}
++	uint32_t nfiles;
++	memcpy(&nfiles, prop, sizeof(nfiles));
++	printf("SWEET BOX: ADT: %u file(s), root install on\n", nfiles);
++
++	vfs_context_t ctx = vfs_context_kernel();
++	unsigned installed = 0;
++	uint32_t i;
++	for (i = 0; i < nfiles; i++) {
++		char pname[16];
++		snprintf(pname, sizeof(pname), "file%u", i);
++		if (SecureDTGetProperty(node, pname, &prop, &length) != kSuccess ||
++		    prop == NULL || length < 6) {
++			printf("SWEET BOX: ADT: bad entry %u\n", i);
++			continue;
++		}
++		const uint8_t *p = (const uint8_t *)prop;
++		uint16_t destlen;
++		memcpy(&destlen, p, sizeof(destlen));
++		if (destlen == 0 || destlen > BOX_MAX_NAME ||
++		    length < 2u + destlen + 4u) {
++			printf("SWEET BOX: ADT: bad entry %u (path %u)\n", i, destlen);
++			continue;
++		}
++		char rel[BOX_MAX_NAME + 1];
++		memcpy(rel, p + 2, destlen);
++		rel[destlen] = '\0';
++		uint32_t size;
++		memcpy(&size, p + 2 + destlen, sizeof(size));
++		const uint8_t *data = p + 2 + destlen + 4;
++		if (length < 2u + destlen + 4u + size) {
++			printf("SWEET BOX: ADT: %s overruns the node\n", rel);
++			continue;
++		}
++		if (!box_path_ok(rel) || !box_root_allowed_path(rel)) {
++			printf("SWEET BOX: ADT: %s: root path not allowed, skipped\n", rel);
++			continue;
++		}
++		char dest[512];
++		snprintf(dest, sizeof(dest), "/%s", rel);
++		if (box_write_file(dest, data, size, ctx) == 0) {
++			printf("SWEET BOX: ADT installed %s (%u B)\n", dest, size);
++			installed++;
++		}
++	}
++	printf("SWEET BOX: ADT done, %u/%u installed\n", installed, nfiles);
++}
++
 +void
 +sweet_box_init(void)
 +{
@@ -504,7 +575,7 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index bb2a2bf..1104ce4 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -951,6 +951,19 @@ bsd_init(void)
+@@ -951,6 +951,21 @@ bsd_init(void)
  	}
  
  
@@ -516,7 +587,9 @@ index bb2a2bf..1104ce4 100644
 +	 */
 +	{
 +		extern void sweet_box_init(void);
++		extern void sweet_box_adt_init(void);
 +		sweet_box_init();
++		sweet_box_adt_init();
 +	}
 +#endif
 +
