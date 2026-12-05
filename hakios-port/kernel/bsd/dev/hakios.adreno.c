@@ -3073,7 +3073,6 @@ static int ring_window_callable = -1;           /* does TrustZone have the call 
 static bool ring_window_open;                   /* opened at this start of the command processor */
 static uint32_t ring_window_asked, ring_window_refused;
 
-static bool
 static bool	gpu_soft_reset_inplace(const char *why);     /* (defined below; the ring waits for it) */
 
 static bool
