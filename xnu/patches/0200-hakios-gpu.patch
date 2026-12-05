@@ -1,9 +1,9 @@
 diff --git a/bsd/dev/hakios.adreno.c b/bsd/dev/hakios.adreno.c
 new file mode 100644
-index 0000000..bc10fdc
+index 0000000..52a4498
 --- /dev/null
 +++ b/bsd/dev/hakios.adreno.c
-@@ -0,0 +1,6767 @@
+@@ -0,0 +1,6779 @@
 +/*
 + * The GPU of the POCO X5 Pro (HK, Adreno 642L/Yupik) or Xiaomi Mi 10 (UMI,
 + * Adreno 650/Kona), woken step by step toward a picture that it fills and the panel shows.
@@ -6096,6 +6096,18 @@ index 0000000..bc10fdc
 +}
 +
 +/* (with gGPULock held) The client whose work hung the GPU: refused from then on. */
++/* (loud) The pipeline's own progress indicators when a client submission stops answering. */
++void
++hakios_gpu_status_dump(void)
++{
++	uint32_t s1 = rd(gpu.base + 0x0211), s2 = rd(gpu.base + 0x0212), s3 = rd(gpu.base + 0x0213);
++	uint32_t cp1 = rd(gpu.base + 0x0825), prot = rd(gpu.base + CP_PROTECT_STATUS);
++
++	printf("adreno: gpu: status: RBBM_STATUS1 %#x, STATUS2 %#x, STATUS3 %#x (SMMU_STALLED_ON_FAULT %u), "
++	    "CP_STATUS_1 %#x, CP_PROTECT %#x, RBBM %#x\n", s1, s2, s3, (s3 >> 24) & 1, cp1, prot,
++	    rd(gpu.base + RBBM_STATUS));
++}
++
 +bool
 +hakios_gpu_space_faulted(void *space)
 +{
@@ -8012,10 +8024,10 @@ index 0000000..35b00e6
 +#endif /* _IOKIT_MINIIOSURFACE_H */
 diff --git a/iokit/Kernel/hakios.gpu.cpp b/iokit/Kernel/hakios.gpu.cpp
 new file mode 100644
-index 0000000..67bfb5c
+index 0000000..da12744
 --- /dev/null
 +++ b/iokit/Kernel/hakios.gpu.cpp
-@@ -0,0 +1,2826 @@
+@@ -0,0 +1,2828 @@
 +/*
 + * HakiosGPU: the phone's Adreno for programs to draw with.
 + *
@@ -8103,7 +8115,8 @@ index 0000000..67bfb5c
 +uint64_t hakios_gpu_ib_base(void);
 +void hakios_gpu_state(const char * why, uint32_t fence);
 +void hakios_gpu_stall(uint32_t fence);
-+void hakios_gpu_ib_compare(uint32_t fence);      /* the parked IB's bytes against the last one that completed */
++void hakios_gpu_ib_compare(uint32_t fence);
++extern void hakios_gpu_status_dump(void);       /* bsd/dev/hakios.adreno.c: RBBM_STATUS1..3 at a stop */      /* the parked IB's bytes against the last one that completed */
 +void hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr);
 +void hakios_gpu_ib_dump(const char *why);       /* defined below, called from bsd/dev/hakios.adreno.c */
 +void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -8336,6 +8349,7 @@ index 0000000..67bfb5c
 +		}
 +	}
 +	IOLog("%s\n", consumed < gLastIbWords ? " (the bracketed dword is the next one the CP would run)" : "");
++	hakios_gpu_status_dump();               /* (the pipeline's indicators: RBBM_STATUS1..3, CP_STATUS_1) */
 +
 +	if (consumed != 0) {
 +		uint32_t pc = 0, hdrAt = 0, hdr = 0, len = 0;
