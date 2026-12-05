@@ -2874,3 +2874,28 @@ Recommendation to try first: **quarantine** — never `bzero`/recycle a space th
 switched to (alioth's "its tables stay, for good" fallback), then stop re-emitting
 `CP_SMMU_TABLE_UPDATE` when the space is unchanged and put `CP_WAIT_FOR_IDLE` in front of a
 real switch. `ring_core_space_return()` is then not needed for the free path.
+
+## 2026-12-05 — presents never wait; the stall moves into submit; ADT installs files
+
+Measured this session on `alioth`, HM7/HM8/HM9 images (kernel int40/int41, Mesa 25.0.7 freedreno):
+
+- **Userland files now install from the boot image.** `tools/mkadt.py --box [DEST=]SRC` packs
+  files into a `/sweet-box` ADT node; patch 0400's `sweet_box_adt_init()` writes them at boot under
+  the SWEETBOX allowlist with `sweetboxroot=1`, independent of the mailbox state. Verified:
+  `SWEET BOX: ADT done, 4/4 installed` for `libhakios.gl.dylib`, `usbsh`, `eagl_test`, `gl_test`.
+  The end-of-partition mailbox cannot be replaced by `fastboot flash userdata` (12 GB sparse
+  flashes left it at an old one-file box), so it is no longer used for installs.
+- **The present no longer blocks.** `app_present()` called `glFinish()` before the panel copy:
+  measured 2.4 s of a 2.45 s present with 5 ms of real copy. `glFenceSync`/`glClientWaitSync`
+  replacements crashed inside OSMesa (`sig 11`, `app_present+0x9dc`, far 0x1c), so the panel path
+  is now `glFlush()` + copy with no wait at all: a torn frame for one refresh beats a frozen screen.
+  With that, frames 1-3 draw the yellow triangle (`centre 255,255,0,255`) and present at once.
+- **The stall is now in submit, not present.** After ~3 frames the app blocks with no output for a
+  minute. Kernel int41 makes a full ring that has not seen `CP_RB_RPTR` move for 2 s reset in place
+  and take the submission (`a full ring no one drains`). On HM9 the GPU instead reported
+  `THE GPU IS BACK after 61 ms; submissions 9 to 28 are lost`, then frames presented with a zero
+  centre (nothing drawn) and the app blocked again. So reset-and-continue loses the submissions it
+  promised to keep, and the draws after it produce nothing.
+- **`fastboot boot` is refused** (`Failed to load/authenticate boot image: Load Error`) while slot
+  `b` (OrangeFox) is active or after many boots; `fastboot --set-active=a` + `fastboot reboot-bootloader`
+  clears it. OrangeFox lives on `boot_b`; slot `a` stays active for RAM boots.
