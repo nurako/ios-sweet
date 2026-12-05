@@ -6865,28 +6865,14 @@ handed:
 	 */
 	if (show_panel && d->surface[i] != NULL) {
 		/*
-		 * A frame is shown only if the GPU finished it; otherwise the panel keeps the last one that was
-		 * finished. glFinish() here blocked the present for seconds on a parked submission (measured
-		 * 2.4 s of a 2.45 s present, with 5 ms of real copy), which is apollo's failure mode: their
-		 * compositor never waits on a frame the GPU did not draw. A sync polled for a few milliseconds
-		 * costs nothing when the GPU is healthy (it is done by then) and skips the frame when it is not.
+		 * Never wait here. glFinish() blocked the present for seconds on a parked submission (measured
+		 * 2.4 s of a 2.45 s present with 5 ms of real copy), and the GL sync objects that replaced it
+		 * crashed inside Mesa's OSMesa on this build (far 0x1c, sig 11 in app_present+0x9dc). A flush
+		 * orders the draws; the panel copy then carries whatever the GPU has finished, and the next
+		 * present carries the rest. A torn frame for one refresh beats a frozen screen.
 		 */
-		static void *last_shown;
-		GLsync sync;
-		GLenum got;
-
 		glFlush();
-		sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-		got = sync != NULL ? glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 4000000ull) : 0x911d /* WAIT_FAILED */;
-		if (sync != NULL) {
-			glDeleteSync(sync);
-		}
-		if (got == GL_ALREADY_SIGNALED || got == GL_CONDITION_SATISFIED) {
-			last_shown = d->surface[i];
-			hakios_show_surface(d->surface[i]);
-		} else if (last_shown != NULL) {
-			hakios_show_surface((IOSurfaceRef)last_shown);
-		}
+		hakios_show_surface(d->surface[i]);
 	}
 	/*
 	 * The layer's contents set on the main thread, later, not here: a game's render thread that took CoreAnimation's
