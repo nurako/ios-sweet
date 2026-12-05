@@ -4369,7 +4369,17 @@ hakios_gpu_space_new(void)
 	}
 	space = (struct gpu_space *)memory;
 	space->name = "a client of the 3D core";
-	space->context = core_space.context;
+	/*
+	 * (2026-12-05) An ASID of its own, not the core's 0 for every client. rui12366B/UniXNU-gts7xlwifi's
+	 * working A650 driver hands each space 16..65535 and invalidates the incoming ASID before TTBR0;
+	 * one ASID for all spaces means the SMMU's cache cannot tell them apart between switches.
+	 */
+	{
+		static uint32_t asid_next = 16;
+
+		space->context = asid_next;
+		asid_next = asid_next >= 250 ? 16 : asid_next + 1;
+	}
 	space->control = core_space.control;
 	for (unsigned i = 0; i < sizeof(shared) / sizeof(shared[0]); i++) {
 		for (uint32_t offset = 0; offset < shared[i].block->size; offset += 4096) {
@@ -4399,10 +4409,11 @@ space_load(struct gpu_space *to)
 
 	space_commit(to);
 	root = kvtophys((vm_offset_t)to->root) | (uint64_t)to->context << 48;
+	/* (the incoming ASID invalidated first: its old entries out before the tables it will walk) */
+	wr(smmu.base + context + SMMU_CB_TLBIASID, to->context);
 	wr(smmu.base + context + SMMU_CB_TTBR0, (uint32_t)root);
 	wr(smmu.base + context + SMMU_CB_TTBR0 + 4, (uint32_t)(root >> 32));
 	settle();
-	wr(smmu.base + context + SMMU_CB_TLBIASID, to->context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
 	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
 	}
@@ -5831,9 +5842,22 @@ gpu_core_restart(bool release, uint32_t failed_after, uint32_t failed_upto, stru
 			space_load(gpu_space_now != NULL ? gpu_space_now : &core_space);
 		}
 		if (release) {
+			/*
+			 * Blame the client's space only when the core says something was wrong. A park with
+			 * CP_HW_FAULT 0 and CP_INTERRUPT_STATUS 0 is our failure mode, not the client's: blaming it
+			 * made every later submission of that client fail with kIOReturnNotResponding for the rest of
+			 * the boot ("GPU back, zero frames, app blocks"). The fence words are still advanced.
+			 */
+			bool wrong = rd(gpu.base + CP_HW_FAULT) != 0 || rd(gpu.base + CP_INTERRUPT_STATUS) != 0;
+
 			gpu_failed_after = failed_after;
 			gpu_failed_upto = failed_upto;
-			gpu_failed_space = blamed;
+			if (blamed != NULL && wrong) {
+				gpu_failed_space = blamed;
+			} else if (blamed != NULL) {
+				printf("adreno: gpu: submission %u parked with no fault; space %p is not blamed\n",
+				    gpu_fence, (void *)blamed);
+			}
 			gpu_failed_any = true;
 			*word = gpu_fence;      /* (every waiter let go: what it waited for will not come) */
 			to_memory((vm_offset_t)word, 4);

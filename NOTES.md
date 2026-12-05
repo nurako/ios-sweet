@@ -2922,3 +2922,19 @@ Measured this session on `alioth`, HM7/HM8/HM9 images (kernel int40/int41, Mesa 
 - **`fastboot boot` is refused** (`Failed to load/authenticate boot image: Load Error`) while slot
   `b` (OrangeFox) is active or after many boots; `fastboot --set-active=a` + `fastboot reboot-bootloader`
   clears it. OrangeFox lives on `boot_b`; slot `a` stays active for RAM boots.
+
+### Later the same day — the wait was part of it, the draw is the wall
+
+- Lead from the repo survey: the parked IB carries a `CP_WAIT_FOR_IDLE` a completed IB does not.
+  `mesa/patches/freedreno-no-wait-idle.patch` makes `OUT_WFI`/`OUT_WFI5` emit nothing. Rebuilt userland.
+- Measured (HM12, kernel int43 with per-space ASIDs, userland from CI 47506890813):
+  the park **moved from IB dword 256 to dword 832** — so the 1 KiB boundary was the wait, not a
+  prefetch limit. The new stop is a type-4 write of 6 registers from 0x8822, and the readback
+  submission then reads all 68 dwords (`CP_IB1_REM_SIZE 0`) yet its `CP_EVENT_WRITE` fence packet
+  (dword 63) never executes. The CP has the whole stream and the fence still does not land: the
+  *draw* is what never retires, which is `RBBM_STATUS 0xe51005` (HLSQ/SP/VPC busy) seen all along.
+- ASID experiment (lead 3): unique ASID per client space is honoured — park dump shows
+  `context 18`, `TTBR0 0x1200021b5cf000` — and the park is unchanged. The secure SMMU does take
+  ASID bits.
+- Blame experiment (lead 1): never reached, because in-place resets do not set `gpu_failed_space`;
+  only the power-cycle path does. Kept the gate (blame only on a real fault) for the path that does.
