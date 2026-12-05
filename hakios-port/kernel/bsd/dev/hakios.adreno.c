@@ -5831,9 +5831,22 @@ gpu_core_restart(bool release, uint32_t failed_after, uint32_t failed_upto, stru
 			space_load(gpu_space_now != NULL ? gpu_space_now : &core_space);
 		}
 		if (release) {
+			/*
+			 * Blame the client's space only when the core says something was wrong. A park with
+			 * CP_HW_FAULT 0 and CP_INTERRUPT_STATUS 0 is our failure mode, not the client's: blaming it
+			 * made every later submission of that client fail with kIOReturnNotResponding for the rest of
+			 * the boot ("GPU back, zero frames, app blocks"). The fence words are still advanced.
+			 */
+			bool wrong = rd(gpu.base + CP_HW_FAULT) != 0 || rd(gpu.base + CP_INTERRUPT_STATUS) != 0;
+
 			gpu_failed_after = failed_after;
 			gpu_failed_upto = failed_upto;
-			gpu_failed_space = blamed;
+			if (blamed != NULL && wrong) {
+				gpu_failed_space = blamed;
+			} else if (blamed != NULL) {
+				printf("adreno: gpu: submission %u parked with no fault; space %p is not blamed\n",
+				    gpu_fence, (void *)blamed);
+			}
 			gpu_failed_any = true;
 			*word = gpu_fence;      /* (every waiter let go: what it waited for will not come) */
 			to_memory((vm_offset_t)word, 4);
