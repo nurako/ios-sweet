@@ -85,7 +85,8 @@ uint32_t hakios_gpu_roq_ib1(void);
 uint64_t hakios_gpu_ib_base(void);
 void hakios_gpu_state(const char * why, uint32_t fence);
 void hakios_gpu_stall(uint32_t fence);
-void hakios_gpu_ib_compare(uint32_t fence);      /* the parked IB's bytes against the last one that completed */
+void hakios_gpu_ib_compare(uint32_t fence);
+extern void hakios_gpu_status_dump(void);       /* bsd/dev/hakios.adreno.c: RBBM_STATUS1..3 at a stop */      /* the parked IB's bytes against the last one that completed */
 void hakios_gpu_ring_snapshot(uint32_t *at, uint32_t *sent, uint32_t *rptr, uint32_t *wptr);
 void hakios_gpu_ib_dump(const char *why);       /* defined below, called from bsd/dev/hakios.adreno.c */
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -318,6 +319,7 @@ hakios_gpu_ib_dump(const char *why)
 		}
 	}
 	IOLog("%s\n", consumed < gLastIbWords ? " (the bracketed dword is the next one the CP would run)" : "");
+	hakios_gpu_status_dump();               /* (the pipeline's indicators: RBBM_STATUS1..3, CP_STATUS_1) */
 
 	if (consumed != 0) {
 		uint32_t pc = 0, hdrAt = 0, hdr = 0, len = 0;

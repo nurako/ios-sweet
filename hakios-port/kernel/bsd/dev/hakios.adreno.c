@@ -6090,6 +6090,21 @@ hakios_gpu_fence_failed(uint32_t fence)
 }
 
 /* (with gGPULock held) The client whose work hung the GPU: refused from then on. */
+/* (loud) The pipeline's own progress indicators when a client submission stops answering. */
+void
+hakios_gpu_status_dump(void)
+{
+	/*
+	 * (only registers a650 is known to answer: 0x0211/0x0212 are not in its register file, and a read of
+	 * an absent offset can stall the bus -- the boot after the first version went straight to fastboot)
+	 */
+	uint32_t s3 = rd(gpu.base + 0x0213);
+	uint32_t cp1 = rd(gpu.base + 0x0825), prot = rd(gpu.base + CP_PROTECT_STATUS);
+
+	printf("adreno: gpu: status: RBBM_STATUS3 %#x (SMMU_STALLED_ON_FAULT %u), CP_STATUS_1 %#x, CP_PROTECT %#x, "
+	    "RBBM %#x\n", s3, (s3 >> 24) & 1, cp1, prot, rd(gpu.base + RBBM_STATUS));
+}
+
 bool
 hakios_gpu_space_faulted(void *space)
 {
