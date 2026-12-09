@@ -1,3 +1,18 @@
+# <div align="center">🛑 THIS PROJECT IS NO LONGER IN DEVELOPMENT</div>
+
+<div align="center">
+
+# **Work has moved to [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)**
+
+That project runs iOS on this same phone — the Xiaomi Mi 11X / Redmi K40 / POCO F3 (`alioth`) — with a working
+GPU compositor, Wi-Fi, audio, Bluetooth, cameras, USB and more. **Use it instead of this repository.**
+
+This repository is kept only as a record of what was tried here.
+
+</div>
+
+---
+
 > [!WARNING]
 > **This project is incomplete, highly experimental, and can brick your device.**
 > It boots a modified Apple XNU kernel on hardware it was never meant for. Drivers are
